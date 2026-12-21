@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Keyboard link navigation</title>
+  <style>
+    body { font-family: sans-serif; margin: 24px; }
+    main { max-width: 640px; }
+    nav a { margin-right: 12px; }
+    .note { padding: 10px; border: 1px solid #999; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Keyboard link navigation</h1>
+    <p>Use Tab or Shift+Tab to move through links and enabled controls. A blue outline marks focus; press Enter on a link to activate it.</p>
+    <nav>
+      <a href="#details">Jump to details</a>
+      <a href="https://example.com/">Open example.com</a>
+    </nav>
+    <p><a id="cancel" href="https://example.com/blocked" onclick="event.preventDefault(); this.setAttribute('data-activated', 'yes')">This link cancels navigation but still handles its click</a></p>
+    <p><button type="button">A control in the same Tab order</button></p>
+    <div class="note" id="details">
+      <h2>Details</h2>
+      <p>Same-page links scroll to their target. The full positive <code>tabindex</code> ordering model is not included.</p>
+    </div>
+  </main>
+</body>
+</html>

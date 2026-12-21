@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kiln external script example</title>
+  <style>
+    body { margin: 32px; font-family: sans-serif; color: #18324a; }
+    .card { padding: 20px; border: 2px solid #72a5c6; background: #edf7fc; }
+  </style>
+  <script defer src="external-scripts.js"></script>
+  <script>
+    document.addEventListener('DOMContentLoaded', function() {
+      const status = document.getElementById('status');
+      if (document.body.getAttribute('data-external-script') === 'ran') {
+        status.textContent = 'External classic script loaded and ran before DOMContentLoaded.';
+      } else {
+        status.textContent = 'The external script did not run.';
+      }
+    });
+  </script>
+</head>
+<body>
+  <div class="card">
+    <h1>New rendering engine, real JavaScript file</h1>
+    <p id="status">Waiting for the page script…</p>
+  </div>
+</body>
+</html>

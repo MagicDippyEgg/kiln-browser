@@ -1,0 +1,7 @@
+# Basic font weight and style rendering
+
+[CSS Fonts Module Level 4](https://www.w3.org/TR/css-fonts-4/) defines inherited `font-weight` values including `normal` (400), `bold` (700), and numeric weights from 1 to 1000. When an exact face is unavailable, the browser uses a nearby face; when no bold face is available and synthesis is allowed, CSS Fonts describes synthesizing bold by drawing a thin stroke around each glyph. The same specification describes an oblique fallback as geometrically shearing each glyph; synthetic faces are approximations, not replacements for designed fonts.
+
+MDN's [font-weight reference](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/font-weight) explains the common 100–900 scale and relative weights. MDN's [font-style reference](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/font-style) lists `normal`, `italic`, and `oblique`; when an appropriate face is unavailable, it describes simulated slanting.
+
+Kiln has a single loaded regular font and its CSS cascade already computes inherited weights, but the painter currently rasterizes text as regular. A practical next step is bounded synthetic bold for weights of at least 600 and a simple synthetic slant for `italic`/`oblique`, plus user-agent defaults for common semantic emphasis elements. Variable-font axes, matching actual font faces, exact OpenType weight interpolation, custom oblique angles, and full font-synthesis controls remain outside the prototype.

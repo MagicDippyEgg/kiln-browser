@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+  <title>Wrapped flex line alignment</title>
+  <style>
+    body { color: #202833; font-size: 16px; background: #ffffff; }
+    h1 { color: #164f91; font-size: 24px; }
+    .container {
+      display: flex;
+      flex-wrap: wrap;
+      align-content: space-between;
+      gap: 8px;
+      width: 360px;
+      height: 200px;
+      background: #f1f5f9;
+    }
+    .item { width: 160px; height: 40px; background: #dceafe; color: #17365d; }
+  </style>
+</head>
+<body>
+  <h1>Wrapped flex line alignment</h1>
+  <p>Two rows are distributed across a fixed-height flex container.</p>
+  <div class="container">
+    <div class="item">Row 1 · item 1</div>
+    <div class="item">Row 1 · item 2</div>
+    <div class="item">Row 2 · item 1</div>
+    <div class="item">Row 2 · item 2</div>
+  </div>
+  <p><a href="https://example.com">Example link</a></p>
+</body>
+</html>

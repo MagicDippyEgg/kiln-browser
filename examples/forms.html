@@ -1,0 +1,74 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Kiln form controls and submission</title>
+  <style>
+    body { margin: 32px; font-size: 18px; color: #202833; }
+    label { display: block; margin-bottom: 8px; }
+    input, select, textarea { width: 320px; padding: 8px; }
+    textarea { height: 64px; }
+    button { margin-top: 12px; padding: 8px 14px; }
+    .preview { margin-top: 18px; padding: 12px; background: #eef3f8; }
+  </style>
+</head>
+<body>
+  <h1>Interactive controls and GET form</h1>
+  <p>Use Tab to focus controls. Space toggles checkboxes and radios; the select changes with Up/Down. Enter or the submit button sends successful values to example.com as a GET request. The referral field is outside the form but associated through form=search-form. Fill the email field first to satisfy the basic required check.</p>
+  <form id="search-form" action="https://example.com/" method="get">
+    <label for="name">Your name</label>
+    <input id="name" name="name" type="text" value="Kai" placeholder="Type a name"
+           oninput="document.getElementById('preview').textContent = this.value">
+    <label for="topic">Topic</label>
+    <select id="topic" name="topic">
+      <option value="renderer" selected>Original renderer</option>
+      <option value="forms">Forms milestone</option>
+    </select>
+    <label for="message">Message</label>
+    <textarea id="message" name="message">Testing select and textarea values.</textarea>
+    <label for="email">Email (required; basic syntax check)</label>
+    <input id="email" name="email" type="email" required placeholder="name@example.test"
+           oninvalid="document.getElementById('validation').textContent = 'Enter a non-empty email-like value.'">
+    <p id="validation">Validation status appears here.</p>
+    <br>
+    <p><input type="checkbox" name="updates" value="yes" checked> Include updates</p>
+    <p><input type="radio" name="section" value="guides" checked> Guides</p>
+    <p><input type="radio" name="section" value="news"> News</p>
+    <p><input type="checkbox" disabled> Disabled option</p>
+    <button type="button"
+            onclick="document.getElementById('preview').textContent = 'Button activated'">
+      Update preview
+    </button>
+    <button id="listener-counter" type="button">Increment listener count</button>
+    <button type="submit" name="go" value="search">Submit as GET</button>
+    <p class="preview">Preview: <span id="preview">Kai</span></p>
+    <p id="listener-count">Listener clicks: 0</p>
+    <p id="ready-state">Waiting for DOMContentLoaded</p>
+    <p>Document click count: <span id="document-count">0</span></p>
+    <p>Window click count: <span id="window-count">0</span></p>
+  </form>
+  <p><label for="referral">Referral code (outside the form)</label>
+    <input id="referral" form="search-form" name="referral" value="newsletter"></p>
+  <script>
+    let clicks = 0;
+    let documentClicks = 0;
+    let windowClicks = 0;
+    document.getElementById('listener-counter').addEventListener('click', function(event) {
+      clicks += 1;
+      document.getElementById('listener-count').textContent = 'Listener clicks: ' + clicks;
+    });
+    document.addEventListener('click', function(event) {
+      documentClicks += 1;
+      document.getElementById('document-count').textContent = String(documentClicks);
+    });
+    window.addEventListener('click', function(event) {
+      windowClicks += 1;
+      document.getElementById('window-count').textContent = String(windowClicks);
+    });
+    document.addEventListener('DOMContentLoaded', function(event) {
+      document.getElementById('ready-state').textContent = 'DOMContentLoaded fired on document';
+    });
+  </script>
+  <p><a href="https://example.com">Example link</a></p>
+</body>
+</html>

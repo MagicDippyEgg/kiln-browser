@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kiln CSS colors</title>
+  <style>
+    body { margin: 24px; color: #202020; font-family: sans-serif; }
+    .swatch { width: 260px; height: 34px; margin: 8px 0; border: 2px solid currentColor; border-radius: 8px; }
+    .named { background: rebeccapurple; color: white; }
+    .hex-alpha { background: #ff800080; }
+    .rgb-legacy { background: rgb(255, 64, 64); }
+    .rgb-modern { background: rgb(0 128 255 / 60%); }
+    .hsl-legacy { background: hsl(120, 100%, 42%); }
+    .hsl-modern { background: hsl(300deg 80% 45% / 55%); }
+    .transparent { background: transparent; }
+    .current { color: slateblue; background: currentColor; }
+    .copy { color: rgba(0, 0, 0, 75%); }
+  </style>
+</head>
+<body>
+  <h1>CSS color formats</h1>
+  <p class="copy">Named colors, hex alpha, RGB and HSL syntax, and color transparency.</p>
+  <div class="swatch named"></div>
+  <div class="swatch hex-alpha"></div>
+  <div class="swatch rgb-legacy"></div>
+  <div class="swatch rgb-modern"></div>
+  <div class="swatch hsl-legacy"></div>
+  <div class="swatch hsl-modern"></div>
+  <div class="swatch transparent"></div>
+  <div class="swatch current"></div>
+  <a href="https://www.w3.org/TR/css-color-4/">CSS Color Module Level 4</a>
+</body>
+</html>

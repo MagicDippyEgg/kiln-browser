@@ -1,0 +1,5 @@
+# HTML `classList` compatibility
+
+The [WHATWG DOM Standard's `Element` interface](https://dom.spec.whatwg.org/#dom-element-classlist) defines `classList` as a same-object `DOMTokenList` backed by the element's `class` attribute; its tokens are the whitespace-separated classes on that element. [MDN's `Element.classList` reference](https://developer.mozilla.org/en-US/docs/Web/API/Element/classList) describes it as a live list and documents `add()`, `remove()`, `contains()`, `replace()`, and `toggle()` operations.
+
+Kiln's current Element façade has `className` but not `classList`. The Mozilla.org live audit consequently reported errors calling `.add()` and `.contains()` on an undefined value. A focused compatibility addition should provide a live, bounded view of the same `class` attribute, with common one-token membership and mutation methods, and reject invalid or oversized tokens without exceeding the existing attribute limits. It remains a small subset rather than a complete `DOMTokenList` implementation.

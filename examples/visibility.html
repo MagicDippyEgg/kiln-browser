@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head>
+  <title>Kiln visibility example</title>
+  <style>
+    html, body { margin: 0; }
+    body { color: #243447; background: #f4f7fb; font-size: 16px; }
+    .reserved { visibility: hidden; padding: 12px; border: 2px solid #7b8794; background: #e9eef4; }
+    .restore { visibility: visible; color: #176b42; background: #e0f2e8; padding: 8px; }
+    .restore a { color: #1557a0; }
+  </style>
+</head>
+<body>
+  <h1>Visibility keeps layout space</h1>
+  <p>The large middle block is hidden, but it still reserves its normal space.</p>
+  <div id="reserved" class="reserved">
+    <h2>Hidden heading</h2>
+    <p>This text, its link, and the button inherit hidden visibility.</p>
+    <a href="https://example.com/hidden">Hidden link</a>
+    <button>Hidden button</button>
+    <p class="restore">This descendant explicitly restores <code>visibility: visible</code>, so its text and <a href="https://example.com/visible">visible link</a> can be seen and used.</p>
+  </div>
+  <p>The following paragraph remains below the reserved block, just as if it were visible.</p>
+</body>
+</html>

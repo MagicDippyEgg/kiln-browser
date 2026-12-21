@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kiln CSS line-height</title>
+  <style>
+    body { margin: 24px; color: #202020; font-family: sans-serif; }
+    .case { width: 420px; margin: 12px 0; padding: 8px; border: 1px solid #888; }
+    .case p { margin: 4px 0; }
+    .child { font-size: 12px; }
+    .number { font-size: 18px; line-height: 1.5; }
+    .length { font-size: 18px; line-height: 27px; }
+    .percent { font-size: 18px; line-height: 150%; }
+  </style>
+</head>
+<body>
+  <h1>CSS line-height inheritance</h1>
+  <p>Compare the small child text in each box: unitless values scale, while resolved lengths stay fixed.</p>
+  <div class="case number">
+    <strong>Unitless multiplier: 1.5</strong>
+    <p>Parent line one<br>Parent line two</p>
+    <p class="child">Smaller child line one<br>Smaller child line two</p>
+  </div>
+  <div class="case length">
+    <strong>Fixed length: 27px</strong>
+    <p>Parent line one<br>Parent line two</p>
+    <p class="child">Smaller child line one<br>Smaller child line two</p>
+  </div>
+  <div class="case percent">
+    <strong>Percentage: 150%</strong>
+    <p>Parent line one<br>Parent line two</p>
+    <p class="child">Smaller child line one<br>Smaller child line two</p>
+  </div>
+  <p><a href="https://www.w3.org/TR/CSS22/visudet.html#propdef-line-height">CSS 2.2 line-height definition</a></p>
+</body>
+</html>

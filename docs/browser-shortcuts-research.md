@@ -1,0 +1,7 @@
+# Research: browser keyboard shortcuts
+
+The official [Chrome keyboard-shortcut reference for Windows and Linux](https://support.google.com/chrome/answer/157179?hl=en&co=GENIE.Platform%3DDesktop) lists `Ctrl+L`, `Alt+D`, or `F6` to focus the address bar; `F5` or `Ctrl+R` to reload; and `Alt+Left` / `Alt+Right` to navigate backward/forward through history. Mozilla's [Firefox keyboard-shortcut reference](https://support.mozilla.org/en-US/kb/keyboard-shortcuts-perform-firefox-tasks-quickly) lists the same mappings and notes that shortcuts can be intercepted by the desktop environment or window manager.
+
+Mozilla's [current-page shortcut table](https://support.mozilla.org/en-US/kb/keyboard-shortcuts-perform-firefox-tasks-quickly) lists `Home` for the top of the page and `End` for the bottom.
+
+Kiln maps the address/reload/history commands before dispatching keys to page-focused links, controls, or elements, so a focused page target does not block them. Unmodified `Home` and `End` jump to the page edges unless the address field, a text/textarea control, or a select has focus; this preserves those controls' editing/selection context. Clicking the address field or using an address-focus shortcut selects the current address so typing replaces it; `Ctrl+A` selects it again after editing. Kiln implements only this small subset: it does not add tabs, cache-bypass reload, browser menus, or every browser shortcut.

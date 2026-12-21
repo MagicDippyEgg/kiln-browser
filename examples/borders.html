@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Kiln border styles</title>
+  <style>
+    body { display: block; margin: 16px; font-size: 16px; }
+    main { display: block; max-width: 700px; }
+    section { display: block; margin: 12px 0; padding: 12px; border: 2px solid #54708a; border-radius: 8px; }
+    .reset { border: 4px solid red; }
+    .reset p { border: none; }
+    .edges { border-style: solid none solid none; border-width: 3px 8px; border-color: #2468ac; }
+    .per-side-colors { border-style: solid; border-width: 4px; border-color: #2468ac #7722aa #a13b58 #128060; }
+    .keyword { border: thick solid green; }
+    .dotted { border: 2px dotted #a13b58; }
+    .dashed { border: 3px dashed #315f89; }
+    input { border: 1px solid #777777; padding: 5px; }
+    button { border: 2px solid #385e87; border-radius: 6px; padding: 4px 8px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>CSS border styles</h1>
+    <section><h2>Solid shorthand</h2><p>A 2px blue-gray solid border with rounded corners.</p></section>
+    <section class="reset"><h2>None reset</h2><p>This paragraph resets its border with <code>border: none</code>.</p></section>
+    <section id="edges" class="edges"><h2>Per-side styles</h2><p>Top and bottom borders remain visible; left and right are none.</p></section>
+    <section class="per-side-colors"><h2>Per-side colors</h2><p>The four-value shorthand colors the top, right, bottom, and left borders independently.</p></section>
+    <section class="keyword"><h2>Width keyword</h2><p><code>thick</code> maps to the prototype's 5px width.</p></section>
+    <section class="dotted"><h2>Dotted border</h2><p>Round dots repeat across the edge with width-relative spacing.</p></section>
+    <section class="dashed"><h2>Dashed border</h2><p>Square-ended dash runs use a bounded, width-relative pattern.</p></section>
+    <p><a href="#edges">Jump to the per-side example</a></p>
+    <p><input value="Styled native input"> <button>Styled button</button></p>
+  </main>
+</body>
+</html>

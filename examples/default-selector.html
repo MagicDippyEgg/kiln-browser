@@ -1,0 +1,34 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>CSS :default selector</title>
+  <style>
+    body { font-family: sans-serif; }
+    :default { background-color: #ddf2df; }
+    :checked { color: #166534; }
+    section { margin: 12px; padding: 12px; }
+  </style>
+</head>
+<body>
+  <h1>CSS :default selector</h1>
+  <p>Green backgrounds mark default controls in Kiln's supported subset. <a href="#settings">Jump to the controls</a>.</p>
+  <button form="settings">External submit button (first in tree order)</button>
+  <form id="settings">
+    <section>
+      <label><input type="checkbox" checked> Checkbox with a checked default</label>
+      <br>
+      <label>Choice:
+        <select>
+          <option selected>Default option</option>
+          <option>Another option</option>
+        </select>
+      </label>
+    </section>
+    <button>First submit button inside the form</button>
+    <button type="submit">Second submit button</button>
+    <button type="button">Not a submit button</button>
+  </form>
+  <p>The checked and selected styles follow live state; <code>:default</code> follows the original attributes.</p>
+</body>
+</html>

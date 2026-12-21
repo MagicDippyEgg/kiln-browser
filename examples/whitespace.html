@@ -1,0 +1,39 @@
+<!doctype html>
+<html>
+<head>
+  <title>Kiln white-space example</title>
+  <style>
+    body { color: #202833; font-size: 16px; line-height: 1.35; background: #ffffff; }
+    h1 { color: #164f91; font-size: 26px; margin: 0 0 12px; }
+    .sample { width: 340px; padding: 8px; margin: 8px 0; border: 1px solid #9aa8b7; background: #f3f6f9; }
+    .normal { white-space: normal; }
+    .nowrap { white-space: nowrap; }
+    .pre-wrap { white-space: pre-wrap; }
+    .break-spaces { white-space: break-spaces; width: 140px; }
+    .pre-line { white-space: pre-line; }
+    code { color: #164f91; }
+  </style>
+</head>
+<body>
+  <h1>CSS white-space modes</h1>
+  <p>Each sample uses the same narrow block to make collapsing and wrapping visible.</p>
+  <p><a href="https://example.com">Whitespace rendering fixture link</a></p>
+  <h2>normal</h2>
+  <div class="sample normal">Repeated     spaces collapse, and this sentence wraps naturally at the block edge.</div>
+  <h2>nowrap</h2>
+  <div class="sample nowrap">Repeated     spaces collapse, but this whole line keeps going past the block edge.</div>
+  <h2>pre (also the default for pre elements)</h2>
+  <pre class="sample">
+const answer = 42;
+if (answer > 0) {
+  show(answer);
+}</pre>
+  <h2>pre-wrap</h2>
+  <div class="sample pre-wrap">Indent stays:    one two three four five six seven eight nine ten.</div>
+  <h2>break-spaces</h2>
+  <div class="sample break-spaces">This    space cluster wraps while its spaces remain visible.</div>
+  <h2>pre-line</h2>
+  <div class="sample pre-line">Repeated     spaces collapse,
+but this source line break stays.</div>
+</body>
+</html>

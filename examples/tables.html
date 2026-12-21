@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+  <title>Kiln table layout check</title>
+  <style>
+    body { font-size: 16px; }
+    table { width: 100%; border-width: 1px; border-color: #536174; }
+    th, td { padding: 8px; border-width: 1px; border-color: #536174; }
+    th { background: #e8eef7; }
+    .note { color: #445; }
+  </style>
+</head>
+<body>
+  <h1>Table layout check</h1>
+  <p class="note">Kiln shares column tracks across rows and places positive colspan values across up to 64 tracks; later cells past that bound are omitted. Width deficits from spanning cells are split evenly across their columns. Zero or invalid spans use one column; rowspan remains unsupported.</p>
+  <table>
+    <thead>
+      <tr><th colspan="2">Current table slice</th><th>Next</th></tr>
+    </thead>
+    <tbody>
+      <tr><td colspan="2">A header cell spanning two columns</td><td>Third-column alignment</td></tr>
+      <tr><td>Columns</td><td>Shared x positions across rows</td><td>Full intrinsic sizing</td></tr>
+      <tr><td>Wrapping</td><td>A longer cell wraps when its column is narrow</td><td>Full intrinsic sizing</td></tr>
+    </tbody>
+    <tfoot>
+      <tr><td>Row spans</td><td>Not implemented</td><td>Future work</td></tr>
+    </tfoot>
+  </table>
+  <p><a href="#table-layout">Read the <span id="table-layout">table-layout notes</span>.</a></p>
+</body>
+</html>

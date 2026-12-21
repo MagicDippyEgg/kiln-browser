@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Border radius — Kiln</title>
+  <style>
+    body {
+      background-color: #eef3f8;
+      color: #193149;
+      padding: 18px;
+    }
+    h1 {
+      font-size: 26px;
+    }
+    p {
+      font-size: 15px;
+    }
+    .shape {
+      background-color: #4389c9;
+      border: 5px solid #193149;
+      color: #ffffff;
+      margin: 10px 0;
+      padding: 12px;
+    }
+    .pill {
+      width: 330px;
+      height: 70px;
+      border-radius: 50% / 35%;
+    }
+    .asymmetric {
+      width: 330px;
+      height: 92px;
+      border-radius: 28px 14% 44px 7% / 18% 32px 24% 12%;
+      background-color: #b45663;
+    }
+    .corner-longhands {
+      width: 330px;
+      height: 84px;
+      border-top-left-radius: 55% 24%;
+      border-bottom-right-radius: 36px 24px;
+      background-color: #8c6eb0;
+    }
+    .circle {
+      width: 112px;
+      height: 112px;
+      border-radius: 50%;
+      background-color: #32866d;
+    }
+  </style>
+</head>
+<body>
+  <h1>CSS border-radius</h1>
+  <p>Percentage radii use the final border-box width and height. A slash supplies separate vertical radii.</p>
+  <p>Reference: <a href="https://www.w3.org/TR/css-backgrounds-3/#border-radius">CSS Backgrounds and Borders Level 3</a>.</p>
+  <h2>Elliptical pill: 50% / 35%</h2>
+  <div class="shape pill">Horizontal and vertical radii differ</div>
+  <h2>Asymmetric ellipse: four values on each axis</h2>
+  <div class="shape asymmetric">Mixed lengths and percentages</div>
+  <h2>Independent corner longhands</h2>
+  <div class="shape corner-longhands">Top-left and bottom-right are set separately</div>
+  <h2>Equal percentage radii on a square</h2>
+  <div class="shape circle">50% corners</div>
+</body>
+</html>

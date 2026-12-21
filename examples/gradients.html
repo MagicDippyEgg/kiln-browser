@@ -1,0 +1,47 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>CSS linear gradients</title>
+  <style>
+    body {
+      background: #f1f5f9;
+      color: #172033;
+      font-size: 16px;
+      margin: 18px;
+    }
+    .sample {
+      display: block;
+      width: 520px;
+      height: 72px;
+      border: 1px solid #64748b;
+      border-radius: 8px;
+      margin-bottom: 8px;
+      padding: 8px;
+    }
+    .default { background: linear-gradient(#2563eb, #bfdbfe); }
+    .right { background: linear-gradient(to right, #0f766e, #99f6e4); }
+    .angle { background: linear-gradient(135deg, #7c3aed, #ec4899); }
+    .stops { background: linear-gradient(90deg, #ef4444 0%, #f59e0b 25%, #84cc16 50%, #06b6d4 75%, #6366f1 100%); }
+    .alpha { background: linear-gradient(to right, rgba(23, 32, 51, 0), rgba(23, 32, 51, 0.85)); color: white; }
+    .current { color: #164e63; background: linear-gradient(to right, currentColor 20%, #cffafe 80%); }
+  </style>
+</head>
+<body>
+  <h1>CSS linear gradients</h1>
+  <p>One bounded gradient layer with cardinal directions, angles, positioned stops, and alpha.</p>
+  <h2>Default direction: to bottom</h2>
+  <div class="sample default">The first stop begins at the top.</div>
+  <h2>Cardinal direction: to right</h2>
+  <div class="sample right">The color flow runs from left to right.</div>
+  <h2>Angle: 135deg</h2>
+  <div class="sample angle">Positive angles rotate clockwise from 0deg (up).</div>
+  <h2>Five positioned stops</h2>
+  <div class="sample stops">Omitted stops between positioned stops are evenly distributed.</div>
+  <h2>Alpha-premultiplied sRGB interpolation</h2>
+  <div class="sample alpha">Transparent dark color to translucent dark color.</div>
+  <h2>currentColor and explicit stop positions</h2>
+  <div class="sample current">The first stop resolves from this element's text color.</div>
+  <p><a href="https://www.w3.org/TR/css-images-3/#linear-gradients">CSS Images Level 3 linear gradients</a></p>
+</body>
+</html>

@@ -1,0 +1,5 @@
+# CSS `font-size` keywords
+
+[CSS Fonts Module Level 4](https://www.w3.org/TR/css-fonts-4/#font-size-prop) defines eight absolute-size keywords (`xx-small` through `xxx-large`) relative to a user-agent size table, plus `larger` and `smaller` relative to the parent. Its [absolute-size mapping table](https://www.w3.org/TR/css-fonts-4/#absolute-size-keyword-mapping) gives scaling factors of 3/5, 3/4, 8/9, 1, 6/5, 3/2, 2, and 3 around `medium`; user agents may tune the actual values. For relative sizing, the specification permits a user-agent-selected ratio around 1.2–1.5.
+
+Kiln uses `medium = 16px` and those published absolute-size factors. `larger` multiplies the parent's computed size by 1.2, while `smaller` divides by 1.2. The property also supports nonnegative `px`, `em`, `rem`, and percentage values, along with `initial`, `inherit`, and `unset`. Nonzero unitless sizes are rejected. For this prototype, `rem` uses a fixed 16px root-size reference; user font preferences and full font matching are not implemented. The [`examples/font-sizes.html`](../examples/font-sizes.html) fixture demonstrates the mappings.

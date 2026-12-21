@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kiln CSS text-indent fixture</title>
+  <style>
+    body { margin: 16px; font-size: 16px; line-height: 1.4; }
+    .sample { width: 360px; margin: 12px 0; padding: 8px; border: 1px solid #888; }
+    .first-line { text-indent: 2em; }
+    .percent { text-indent: 10%; }
+    .negative { text-indent: -12px; }
+    .reset { text-indent: initial; }
+  </style>
+</head>
+<body>
+  <h1>CSS text-indent</h1>
+  <p><a href="https://example.com">A regular hyperlink</a> also exercises link geometry.</p>
+  <p class="sample first-line">A positive length indents only this paragraph's first formatted line. The wrapped continuation returns to the block's normal inline start.</p>
+  <p class="sample percent">A percentage is resolved against this block's own content width rather than the viewport.</p>
+  <p class="sample negative">A negative length pulls the first formatted line toward the start edge.</p>
+  <div class="sample first-line">
+    <p>Indentation is inherited by this child paragraph.</p>
+    <p class="reset">The initial keyword resets the inherited indent to zero.</p>
+  </div>
+  <p class="sample first-line">A forced line break ends the first-line indent.<br>The line after this break begins at the normal inline start.</p>
+</body>
+</html>

@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Kiln font weight and style subset</title>
+  <style>
+    body { font-family: sans-serif; }
+    .sample { margin: 0.6em 0; }
+    .regular { font-weight: 400; }
+    .medium { font-weight: 500; }
+    .semibold { font-weight: 600; }
+    .bold { font-weight: 700; }
+    .heavy { font-weight: 900; }
+    .italic { font-style: italic; }
+    .oblique { font-style: oblique; }
+    .parent { font-weight: 700; }
+    .inherit { font-style: italic; }
+  </style>
+</head>
+<body>
+  <h1>Font weight and style</h1>
+  <p class="sample regular">Regular (400): Kiln is drawing this with the base font.</p>
+  <p class="sample medium">Medium (500): weights below 600 use the regular face.</p>
+  <p class="sample semibold">Semibold (600): synthetic bold begins here.</p>
+  <p class="sample bold">Bold (700): the browser's built-in bold fallback.</p>
+  <p class="sample heavy">Heavy (900): rendered with the same bounded bold fallback.</p>
+  <p class="sample italic">Italic text is synthetically slanted.</p>
+  <p class="sample oblique">Oblique text uses the same approximate slant.</p>
+  <p class="sample parent">Bold is inherited by <span>this child</span>; <span style="font-weight:400">a child can reset it</span>.</p>
+  <p class="sample inherit">Italic is inherited by <span>nested text too</span>.</p>
+  <p><a href="#semantics">Jump to the semantic emphasis examples</a>.</p>
+  <p id="semantics"><strong>Strong</strong> and <b>bold</b> use the built-in bold default; <em>emphasis</em> and <i>italic</i> use the italic default.</p>
+  <p>These effects are drawn from one regular font; advances and line wrapping remain based on that regular font.</p>
+</body>
+</html>

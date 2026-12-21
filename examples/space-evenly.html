@@ -1,0 +1,62 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>CSS space-evenly alignment</title>
+  <style>
+    body {
+      background: #f1f5f9;
+      color: #172033;
+      font-size: 16px;
+      margin: 18px;
+    }
+    .row, .wrapped, .grid {
+      border: 1px solid #64748b;
+      background: #e2e8f0;
+      margin-bottom: 14px;
+    }
+    .row {
+      display: flex;
+      width: 420px;
+      gap: 10px;
+      justify-content: space-evenly;
+    }
+    .wrapped {
+      display: flex;
+      flex-wrap: wrap;
+      align-content: space-evenly;
+      width: 220px;
+      height: 150px;
+      gap: 8px;
+    }
+    .grid {
+      display: grid;
+      width: 420px;
+      height: 130px;
+      grid-template-columns: repeat(3, 60px);
+      grid-template-rows: repeat(2, 36px);
+      gap: 8px;
+      justify-content: space-evenly;
+      align-content: space-evenly;
+    }
+    .item {
+      width: 60px;
+      height: 36px;
+      background: linear-gradient(to right, #2563eb, #7dd3fc);
+      border: 1px solid #1e3a8a;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <h1>CSS space-evenly</h1>
+  <p>The same extra space appears before, between, and after alignment subjects.</p>
+  <h2>Flex: justify-content</h2>
+  <div class="row"><div class="item">A</div><div class="item">B</div><div class="item">C</div></div>
+  <h2>Flex: align-content with wrapped lines</h2>
+  <div class="wrapped"><div class="item">A</div><div class="item">B</div><div class="item">C</div><div class="item">D</div></div>
+  <h2>Grid: justify-content and align-content</h2>
+  <div class="grid"><div class="item">A</div><div class="item">B</div><div class="item">C</div><div class="item">D</div><div class="item">E</div><div class="item">F</div></div>
+  <p><a href="https://www.w3.org/TR/css-align-3/#distribution-values">CSS Box Alignment Level 3 distribution values</a></p>
+</body>
+</html>

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kiln CSS font-size keywords</title>
+  <style>
+    body { margin: 16px; color: #202833; }
+    .sample { margin: 8px 0; }
+    .parent { font-size: 20px; }
+  </style>
+</head>
+<body>
+  <h1>CSS font-size keywords</h1>
+  <p><a href="#relative">Jump to relative sizes</a></p>
+  <p class="sample" style="font-size:xx-small">xx-small (3/5 of medium)</p>
+  <p class="sample" style="font-size:x-small">x-small (3/4 of medium)</p>
+  <p class="sample" style="font-size:small">small (8/9 of medium)</p>
+  <p class="sample" style="font-size:medium">medium (Kiln's 16px reference)</p>
+  <p class="sample" style="font-size:large">large (6/5 of medium)</p>
+  <p class="sample" style="font-size:x-large">x-large (3/2 of medium)</p>
+  <p class="sample" style="font-size:xx-large">xx-large (2× medium)</p>
+  <p class="sample" style="font-size:xxx-large">xxx-large (3× medium)</p>
+  <div class="parent" id="relative">
+    <p class="sample">Parent size: 20px</p>
+    <p class="sample" style="font-size:larger">larger: 1.2× the parent</p>
+    <p class="sample" style="font-size:smaller">smaller: parent ÷ 1.2</p>
+  </div>
+</body>
+</html>

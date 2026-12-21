@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Kiln text-transform subset</title>
+  <style>
+    body { font-family: sans-serif; }
+    .sample { margin: 0.7em 0; }
+    .upper { text-transform: uppercase; color: #174a8b; }
+    .lower { text-transform: lowercase; color: #6b2638; }
+    .title { text-transform: capitalize; }
+    .parent { text-transform: uppercase; }
+    .parent .reset { text-transform: none; }
+  </style>
+</head>
+<body>
+  <h1>Text transformation</h1>
+  <p class="sample upper">Mixed case and straße become uppercase.</p>
+  <p class="sample lower">MIXED CASE BECOMES LOWERCASE.</p>
+  <p class="sample title">capitalize handles words separated by punctuation.</p>
+  <p class="sample parent">The property is inherited by <span>child text</span>, while a reset span is <span class="reset">left unchanged</span>.</p>
+  <p><a href="#details">Back to the bounded renderer feature list</a></p>
+  <p id="details">The DOM text stays unchanged; this demo uses a bounded Unicode case-mapping subset.</p>
+</body>
+</html>

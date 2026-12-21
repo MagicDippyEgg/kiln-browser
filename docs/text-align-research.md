@@ -1,0 +1,5 @@
+# CSS text alignment research
+
+[CSS Text Module Level 3, section 6.1](https://www.w3.org/TR/css-text-3/#text-align-property) defines `start` and `end` as alignment to the inline start and end edges. Which physical edge those mean depends on the line box's direction: in the default left-to-right direction, `start` is left and `end` is right. The [MDN `text-align` reference](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/text-align) summarizes the same mapping. The module also defines `justify`, `match-parent`, and other values that need additional line distribution or direction behavior.
+
+Kiln currently supports physical `left`, `center`, and `right` alignment but has no `direction` or bidirectional text support. It can safely accept `start` and `end` as aliases for `left` and `right` in its current default-LTR subset. This does not claim correct logical alignment for RTL content. `justify`, `match-parent`, writing modes, and Unicode bidirectional reordering remain outside the implementation.

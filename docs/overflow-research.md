@@ -1,0 +1,5 @@
+# CSS overflow compatibility notes
+
+The [CSS Overflow Module Level 3](https://www.w3.org/TR/css-overflow-3/) defines `overflow-x` and `overflow-y` with an initial value of `visible`; neither property is inherited. The `overflow` shorthand sets the x and y values in that order, copying the first value when only one is supplied. `visible` renders content outside the element box, while `hidden`, `clip`, `scroll`, and `auto` constrain painted overflow; `hidden` and `clip` differ in their scrolling semantics.
+
+Kiln’s current subset models `visible` separately from clipped overflow for each axis and honors both the shorthand and axis longhands. For visual output, `hidden`, `clip`, `scroll`, `auto`, and the legacy `overlay` alias all clip descendants; Kiln does not yet provide nested scroll containers or scrollbar UI. Clipping currently uses the element border box as its clip rectangle, rather than the spec’s padding-box/overflow-clip-edge details. Visible overflow remains subject to viewport and ancestor clip regions.

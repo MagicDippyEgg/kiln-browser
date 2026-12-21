@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kiln picture source selection</title>
+  <style>
+    body { font: 16px sans-serif; margin: 24px; }
+    img { width: 320px; height: 180px; border: 1px solid #555; }
+  </style>
+</head>
+<body>
+  <h1>Picture source selection</h1>
+  <p>The browser checks source media and supported image type, then selects from srcset.</p>
+  <p>Back to the <a href="https://example.com/">example page</a>.</p>
+  <picture>
+    <source media="(min-width: 600px)" type="image/webp"
+            srcset="assets/sample.webp 320w" sizes="320px">
+    <img src="assets/sample.jpg" alt="Local responsive-image example">
+  </picture>
+</body>
+</html>

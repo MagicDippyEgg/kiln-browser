@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Form validity selectors</title>
+    <style>
+      body { font-family: sans-serif; }
+      label { display: block; margin: 8px 0; }
+      input:valid, select:valid, textarea:valid { color: green; }
+      input:invalid, select:invalid, textarea:invalid { color: red; }
+      input:in-range { background-color: #dfd; }
+      input:out-of-range { background-color: #fdd; }
+    </style>
+  </head>
+  <body>
+    <h1>Form validity selectors</h1>
+    <p>Green controls pass Kiln's supported checks; red controls fail one.</p>
+    <p><a href="#controls">Skip to the controls</a></p>
+    <form id="controls">
+      <label>Valid email <input type="email" value="hello@example.com"></label>
+      <label>Invalid email <input type="email" value="not-an-email"></label>
+      <label>Required text <input required></label>
+      <label>Required choice
+        <select required>
+          <option value="">Choose one</option>
+          <option value="yes">Yes</option>
+        </select>
+      </label>
+      <label>Number in range (0–10) <input type="number" min="0" max="10" value="7"></label>
+      <label>Number above max <input type="number" min="0" max="10" value="12"></label>
+      <label>Message <textarea required></textarea></label>
+    </form>
+    <p>Disabled, read-only, and hidden inputs do not match either validity pseudo-class.</p>
+    <input type="email" value="bad" disabled>
+    <input type="email" value="bad" readonly>
+    <input type="hidden" required>
+  </body>
+</html>

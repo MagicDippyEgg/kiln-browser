@@ -1,0 +1,38 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Keyboard navigation and tabindex</title>
+  <style>
+    body { font-family: sans-serif; margin: 24px; line-height: 1.4; }
+    main { max-width: 680px; }
+    nav a, button { margin: 8px; }
+    .tab-target { margin-top: 14px; padding: 12px; border: 1px solid #527; }
+    .note { margin-top: 20px; padding: 12px; border: 1px solid #999; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Keyboard navigation and tabindex</h1>
+    <p>Press Tab to visit positive integer tabindex values first, in ascending numeric order with document-order ties. Zero and default targets follow in tree order. Negative tabindex values are skipped by Tab but remain available to the mouse for links and controls.</p>
+    <nav>
+      <a href="#first">First link in source order</a>
+      <a href="#skipped" tabindex="-1">Skipped by Tab</a>
+      <button type="button" tabindex="-2">Also skipped by Tab</button>
+      <button type="button" tabindex="0">Explicit zero, in tree order</button>
+      <button type="button" tabindex="2">Positive two</button>
+      <button type="button" tabindex="5">Positive five</button>
+      <a href="#last">Last link in source order</a>
+    </nav>
+    <div class="tab-target" id="priority-target" tabindex="1">This rendered div has tabindex="1": it comes before the later buttons even though it appears after the nav. Clicking it also moves focus here. Enter has no generic div activation action.</div>
+    <div class="tab-target" id="focus-target" tabindex="0">This rendered div joins the default tree-order group because it has tabindex="0".</div>
+    <section class="note" id="first">
+      <h2>What this demonstrates</h2>
+      <p>Positive values sort numerically, and equal values retain document order. Zero/default targets follow in document order; negative integer values exclude supported links and controls from sequential navigation without changing their mouse hit targets.</p>
+      <p>Programmatic focus and dynamic <code>:focus</code> style recalculation remain unsupported.</p>
+    </section>
+    <p id="skipped">This target exists for the skipped link.</p>
+    <p id="last">The final link is near the end of the default-order group.</p>
+  </main>
+</body>
+</html>

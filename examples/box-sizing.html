@@ -1,0 +1,55 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Kiln CSS sizing and cascade</title>
+  <style>
+    body { font-size: 16px; color: #263238; }
+    .shell {
+      box-sizing: border-box;
+      width: 90%;
+      max-width: 640px;
+      margin: 0 auto;
+      padding: 16px;
+      border-width: 2px;
+      border-color: #607d8b;
+      background-color: #f5f8fa;
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .card {
+      box-sizing: border-box;
+      width: 100%;
+      padding: 12px;
+      border-width: 1px;
+      border-color: #90a4ae;
+      background-color: #ffffff;
+    }
+    .note { color: #1565c0; }
+    .priority { color: #c62828 !important; }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <h1 id="top">CSS sizing and cascade</h1>
+    <p>This page demonstrates border-box sizing in a centered responsive wrapper.</p>
+    <div class="cards">
+      <section class="card">
+        <h2>Content sizing</h2>
+        <p class="note priority">The important color declaration wins.</p>
+        <input aria-label="Demo field" value="Native control">
+      </section>
+      <section class="card">
+        <h2>Table sizing</h2>
+        <table style="box-sizing:border-box;width:100%;padding:4px;border-width:1px">
+          <tr><td>Border-box table</td><td>Two cells</td></tr>
+        </table>
+      </section>
+    </div>
+    <p><a href="#top">Return to the top</a></p>
+  </main>
+</body>
+</html>

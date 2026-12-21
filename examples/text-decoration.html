@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Kiln text-decoration subset</title>
+  <style>
+    body { font-family: sans-serif; }
+    .line { margin: 0.7em 0; }
+    .sample { text-decoration-line: underline; color: #174a8b; }
+    .overline { text-decoration: overline; color: #5a3c87; }
+    .strike { text-decoration-line: line-through; color: #8a3b24; }
+    .combo { text-decoration: underline line-through; color: #176148; }
+    .none { text-decoration: none; color: #6b2638; }
+    .inherited-underline span { text-decoration: none; color: #174a8b; }
+  </style>
+</head>
+<body>
+  <h1>Text decoration</h1>
+  <p class="line"><a href="#details">Links are underlined by default; the line crosses collapsed spaces.</a></p>
+  <p class="line sample">The CSS text-decoration-line longhand also underlines this text.</p>
+  <p class="line overline">This paragraph demonstrates overline.</p>
+  <p class="line strike">This paragraph demonstrates line-through.</p>
+  <p class="line combo">An underline and line-through can be combined.</p>
+  <p class="line none">The none value removes this paragraph's own decoration.</p>
+  <p class="line inherited-underline" style="text-decoration: underline">A child saying none <span>does not cancel its parent's propagated underline.</span></p>
+  <p id="details">Decoration lines extend over retained collapsed spaces; positions and color inheritance are approximate.</p>
+</body>
+</html>

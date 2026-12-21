@@ -1,0 +1,9 @@
+# CSS attribute-selector research
+
+The [Selectors Level 4 attribute-selector section](https://www.w3.org/TR/selectors-4/#attribute-selectors) defines attribute presence and exact matching, whitespace-token (`~=`), hyphen-prefix (`|=`), and substring (`^=`, `$=`, `*=`) operators. It also defines the optional `i` and `s` modifiers for ASCII case-insensitive and case-sensitive value matching. [MDN's attribute-selector reference](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Selectors/Attribute_selectors) summarizes the syntax and examples.
+
+For HTML, the [WHATWG HTML Standard's selector-matching rules](https://html.spec.whatwg.org/multipage/semantics-other.html#case-sensitivity-of-selectors) make attribute names ASCII case-insensitive. Attribute values are otherwise compared exactly, except for its listed legacy/enumerated attribute names, whose values are ASCII case-insensitive by default. The `i` and `s` modifiers override that default. Kiln's HTML parser already lowercases attribute names while preserving values, so selector matching follows those rules for its HTML documents.
+
+Kiln now supports `[attr]`, `[attr=value]`, `[attr~=value]`, `[attr|=value]`, `[attr^=value]`, `[attr$=value]`, and `[attr*=value]`, with quoted or simple unquoted values and the `i`/`s` modifiers. Whitespace-token matching uses CSS ASCII whitespace; prefix, suffix, substring, and token matching do not treat an empty search string as a match. CSS escapes in quoted values are decoded, including simple and hexadecimal escapes.
+
+This is still a bounded parser: namespaces, escaped attribute names and unquoted identifiers, the complete CSS Syntax grammar, XML/SVG host-language rules, and non-HTML documents are not implemented. Regression tests cover all supported operators, flags, HTML defaults, token whitespace, quoted escapes, invalid modifiers, and empty substring operands. These additions do not imply broad website or standards conformance.

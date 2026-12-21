@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Filtered nth-child selectors</title>
+  <style>
+    .items li:nth-child(odd of .featured) { color: #aa2211; }
+    .items li:nth-last-child(1 of .featured) { font-weight: 700; }
+    .items li:nth-child(2 of .featured, #unused) { background-color: #e5f2ff; }
+  </style>
+</head>
+<body>
+  <h1>Filtered sibling counting</h1>
+  <ul class="items">
+    <li class="featured">Featured one</li>
+    <li>Ordinary item</li>
+    <li class="featured">Featured two</li>
+    <li class="featured">Featured three</li>
+  </ul>
+  <a href="#details" id="details">The filter is applied before counting siblings.</a>
+</body>
+</html>

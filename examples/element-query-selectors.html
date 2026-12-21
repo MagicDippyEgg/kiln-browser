@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Element-scoped selector queries</title>
+  <style>
+    body { font: 16px sans-serif; margin: 2rem; }
+    section { border: 2px solid #174f8a; margin: 1rem 0; padding: 1rem; }
+    .match { color: #aa2211; }
+    #status { font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h1>Element-scoped queries</h1>
+  <p><a href="#status">Jump to query results</a></p>
+  <main id="outer">
+    <section id="subject">
+      <p class="match">Direct match</p>
+      <div><p class="match">Nested match</p></div>
+    </section>
+    <p class="match">Outside the queried element</p>
+  </main>
+  <p id="status">Script pending</p>
+  <script>
+    const subject = document.getElementById('subject');
+    const withOutsideAncestor = subject.querySelectorAll('#outer .match');
+    const direct = subject.querySelectorAll(':scope > .match');
+    const first = direct[0];
+    const nearestOuter = first.closest('#outer');
+    const originalId = first.id;
+    first.id = 'runtime-match';
+    const idReflected = document.querySelector('#runtime-match') === first;
+    first.id = originalId;
+    first.className = first.className + ' scripted';
+    first.setAttribute('data-state', 'ready');
+    const attributeMatched = first.matches('[data-state="ready"]');
+    first.removeAttribute('data-state');
+    const missingIsNull = first.getAttribute('data-state') === null;
+    document.getElementById('status').textContent =
+      withOutsideAncestor.length + ' descendants matched with outer ancestor context; ' +
+      direct.length + ' matched as direct children of :scope; ' +
+      'first matches .match: ' + first.matches('.match') + '; closest #outer: ' +
+      nearestOuter.id + '; id reflection: ' + idReflected + '; className: ' + first.className +
+      '; attribute selector before removal: ' + attributeMatched +
+      '; missing getAttribute returns null: ' + missingIsNull + '.';
+  </script>
+</body>
+</html>

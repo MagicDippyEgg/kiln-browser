@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Bounded document.querySelectorAll()</title>
+  <style>
+    body { font: 16px sans-serif; margin: 2rem; }
+    .item { border-left: 4px solid #174f8a; margin: 0.5rem 0; padding: 0.5rem; }
+    #status { color: #174f8a; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h1>Static selector results</h1>
+  <p><a href="#status">Jump to the query result</a></p>
+  <p class="item">First match</p>
+  <p class="item">Second match</p>
+  <p id="status">Script pending</p>
+  <script>
+    const snapshot = document.querySelectorAll('.item');
+    snapshot.forEach(function (item, index) {
+      item.setAttribute('data-index', String(index + 1));
+    });
+    const later = document.createElement('p');
+    later.setAttribute('class', 'item');
+    later.textContent = 'Added after the snapshot';
+    document.body.appendChild(later);
+    document.getElementById('status').textContent =
+      'Snapshot length: ' + snapshot.length +
+      '; fresh query length: ' + document.querySelectorAll('.item').length + '.';
+  </script>
+</body>
+</html>

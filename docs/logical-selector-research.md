@@ -1,0 +1,7 @@
+# Research: `:is()` and `:where()` logical selectors
+
+[Selectors Level 4 §4.2](https://www.w3.org/TR/selectors-4/#matches) defines `:is()` as matching when any member of its forgiving selector list matches; its specificity is replaced by the most specific surviving argument. [Section 4.4](https://www.w3.org/TR/selectors-4/#zero-matches) defines `:where()` with the same matching behavior but zero specificity. The [MDN `:is()` reference](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Selectors/:is) and [MDN `:where()` reference](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Selectors/:where) explain forgiving parsing: invalid or unsupported alternatives are ignored while supported alternatives remain usable. Pseudo-elements are not valid arguments.
+
+Kiln implements a bounded subset: each list entry is one supported compound selector, with combinators and pseudo-elements unsupported. Invalid or unsupported entries are discarded; an empty surviving list is valid and matches nothing. `:is()` takes the maximum specificity among surviving entries, while `:where()` contributes none. Functional nesting is capped at 32 levels, and selector tokenization handles balanced parentheses, brackets, and quoted attribute values.
+
+Rust tests cover list matching, ignored unsupported alternatives, empty lists, nested logical selectors, and specificity-sensitive cascade outcomes. This is not full Selectors Level 4 support.

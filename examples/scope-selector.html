@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Document-root scope selectors</title>
+  <style>
+    :scope { color: #174f8a; }
+    :scope > body > .direct { color: #aa2211; }
+    :scope .nested { font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h1>Document-root :scope</h1>
+  <p class="direct">A direct child path from the document element.</p>
+  <div><p class="nested">A descendant matched within the document scope.</p></div>
+  <a href="#more">The document element is the scope root.</a>
+</body>
+</html>

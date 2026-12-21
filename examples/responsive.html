@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head>
+  <title>Kiln responsive layout example</title>
+  <style>
+    body { color: #202833; font-size: 16px; line-height: 1.4; background: #ffffff; }
+    h1 { color: #164f91; font-size: 28px; margin: 0 0 12px; }
+    .shell { width: 80%; background: #f1f5f9; padding: 12px; border-radius: 12px; }
+    .card { width: 50%; background: #dceafe; padding: 12px; border: 1px solid #90b3e3; border-radius: 8px; }
+    .row { display: flex; flex-wrap: wrap; width: 80%; gap: 12px; margin-top: 16px; }
+    .item { width: 40%; background: #e6f3e8; padding: 10px; border-radius: 6px 12px; }
+    @media (width <= 900px) {
+      .row { width: 100%; flex-direction: column; }
+      .item { width: 100%; }
+    }
+    a { color: #0645ad; }
+  </style>
+</head>
+<body>
+  <h1>Viewport-aware layout in Kiln</h1>
+  <p>The boxes use percentage widths, a wrapped flex row, and a Level 4 width-range media query.</p>
+  <div class="shell">
+    <div class="card">A nested block at 50% width</div>
+  </div>
+  <div class="row">
+    <div class="item">Responsive card one</div>
+    <div class="item">Responsive card two</div>
+    <div class="item">Responsive card three</div>
+  </div>
+  <p>The check command uses an 800px CSS viewport; the fixed browser window uses 1080px.</p>
+  <p><a href="https://example.com">A normal link remains available</a>.</p>
+</body>
+</html>

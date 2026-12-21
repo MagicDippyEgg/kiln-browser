@@ -1,0 +1,8 @@
+/target/
+/dist/
+/current-site-screenshots/
+/screenshots-relay-*/
+*.zip
+*.orig
+src/.*.tmp*
+/kiln-smoke-xvfb.png

@@ -1,0 +1,10 @@
+body {
+  font-family: sans-serif;
+  margin: 24px;
+  color: #203040;
+}
+
+img {
+  display: block;
+  margin: 16px 0;
+}

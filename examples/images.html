@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head>
+  <title>Kiln static image example</title>
+  <style>
+    html, body { margin: 0; }
+    body { color: #263342; background: #f4f7fb; font-size: 16px; }
+    h1 { color: #17365d; }
+    .row { display: flex; width: 720px; gap: 12px; }
+    .card { width: 228px; padding: 8px; border: 1px solid #cbd5e1; background: #ffffff; }
+    img { width: 200px; height: 112px; border: 1px solid #8795a5; }
+  </style>
+</head>
+<body>
+  <h1>Static image milestone</h1>
+  <p>These local fixtures exercise the bounded PNG, JPEG, WebP, and GIF image pipeline.</p>
+  <div class="row">
+    <div class="card"><h2>PNG with alpha</h2><img src="assets/sample.png" alt="Transparent mountain illustration"></div>
+    <div class="card"><h2>JPEG</h2><img src="assets/sample.jpg" alt="JPEG mountain illustration"></div>
+    <div class="card"><h2>WebP</h2><img src="assets/sample.webp" alt="WebP mountain illustration"></div>
+  </div>
+  <div class="row">
+    <div class="card"><h2>GIF (first frame)</h2><img src="assets/sample.gif" alt="GIF mountain illustration"></div>
+  </div>
+  <p><a href="https://example.com">Example link</a> · GIFs show their first frame; animation playback and SVG remain out of scope.</p>
+</body>
+</html>

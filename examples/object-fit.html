@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>CSS object-fit</title>
+  <style>
+    body {
+      background: #f1f5f9;
+      color: #172033;
+      font-size: 16px;
+      margin: 18px;
+    }
+    .sample {
+      display: block;
+      width: 220px;
+      height: 96px;
+      background: #dbeafe;
+      border: 1px solid #64748b;
+      margin-bottom: 8px;
+    }
+    .contain { object-fit: contain; }
+    .cover { object-fit: cover; }
+    .cover-left { object-fit: cover; object-position: left center; }
+    .cover-right { object-fit: cover; object-position: right center; }
+    .fill { object-fit: fill; }
+    .none { object-fit: none; }
+    .scale-down { object-fit: scale-down; }
+  </style>
+</head>
+<body>
+  <h1>CSS object-fit</h1>
+  <p>Each image uses the same fixed box with a different content fitting mode.</p>
+  <h2>contain</h2>
+  <img class="sample contain" src="assets/sample.png" alt="Mountain illustration, contained">
+  <h2>cover</h2>
+  <img class="sample cover" src="assets/sample.png" alt="Mountain illustration, cropped to cover">
+  <h2>cover, object-position: left center</h2>
+  <img class="sample cover-left" src="assets/sample.png" alt="Mountain illustration, cover crop aligned left">
+  <h2>cover, object-position: right center</h2>
+  <img class="sample cover-right" src="assets/sample.png" alt="Mountain illustration, cover crop aligned right">
+  <h2>fill</h2>
+  <img class="sample fill" src="assets/sample.png" alt="Mountain illustration, stretched to fill">
+  <h2>none</h2>
+  <img class="sample none" src="assets/sample.png" alt="Mountain illustration at its natural size">
+  <h2>scale-down</h2>
+  <img class="sample scale-down" src="assets/sample.png" alt="Mountain illustration scaled down to fit">
+  <p><a href="https://www.w3.org/TR/css-images-3/#the-object-fit">CSS Images object-fit specification</a> · <a href="https://www.w3.org/TR/css-images-3/#the-object-position">object-position</a></p>
+</body>
+</html>

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kiln CSS custom-properties example</title>
+  <style>
+    :root {
+      --page-background: #f4f7fb;
+      --card-background: #ffffff;
+      --text-color: #172554;
+      --accent-color: #2563eb;
+      --space: 16px;
+      --corner-radius: 12px;
+    }
+
+    body {
+      background-color: var(--page-background);
+      color: var(--text-color, #1f2937);
+    }
+
+    .cards {
+      display: flex;
+      gap: var(--space);
+    }
+
+    .card {
+      background-color: var(--card-background, #ffffff);
+      border-radius: var(--corner-radius);
+      padding: var(--space);
+    }
+
+    .card a {
+      color: var(--accent-color);
+    }
+  </style>
+</head>
+<body>
+  <main class="cards">
+    <section class="card">
+      <h1>Theme tokens</h1>
+      <p>Custom properties inherit from <code>:root</code> and can feed regular CSS properties.</p>
+      <a href="#details">Read the details</a>
+    </section>
+  </main>
+</body>
+</html>

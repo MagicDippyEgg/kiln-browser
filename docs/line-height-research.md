@@ -1,0 +1,7 @@
+# CSS line-height research
+
+CSS 2.2 classifies `line-height` as an inherited property. Its computed value preserves a unitless `<number>` as specified, but resolves `<length>` and `<percentage>` values to absolute lengths; percentages are based on the element's computed font size. See the [CSS 2.2 line-height definition](https://www.w3.org/TR/CSS22/visudet.html#propdef-line-height). MDN's [line-height reference](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/line-height) summarizes the same categories and explains why unitless values scale with descendants while lengths and percentages can inherit as fixed distances.
+
+Kiln stores computed values as `LineHeight::Number` or `LineHeight::Length`. Unitless values remain multipliers and scale with each descendant's font size; supported `px`, `em`, and percentage values resolve against the declaring element's computed font size and inherit as fixed CSS-pixel lengths. `normal` remains Kiln's approximate `1.25` multiplier.
+
+The focused `invalid_important_values_do_not_hide_valid_declarations_or_shorthands` regression verifies that a valid important `line-height: 20px` survives a later invalid important value and remains `LineHeight::Length(20.0)`. `line_height_inherits_unitless_numbers_but_keeps_absolute_lengths` checks unitless scaling, inherited percentage/`em`/`px` lengths, and a descendant override. These correct the earlier inheritance bug without implementing the full inline formatting model, exact font metrics, or CSS Inline Layout behavior.

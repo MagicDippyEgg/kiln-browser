@@ -1,0 +1,9 @@
+# Bounded JavaScript URL APIs
+
+The [WHATWG URL Standard](https://url.spec.whatwg.org/) defines relative URL resolution, the `URL` and `URLSearchParams` interfaces, and their shared query-parameter state. The [MDN URLSearchParams reference](https://developer.mozilla.org/en-US/docs/Web/API/URLSearchParams) summarizes the common iterable and query operations implemented here.
+
+Kiln's bounded JavaScript slice provides `new URL(input[, base])`, `URL.parse(input[, base])` and `URL.canParse(input[, base])`, URL component getters and setters (`href`, `origin`, `protocol`, `username`, `password`, `host`, `hostname`, `port`, `pathname`, `search`, and `hash`), and `toString()`/`toJSON()`. `URLSearchParams` accepts a query string, iterable pairs, or a record; it supports `size`, `append`, `delete`, `get`, `getAll`, `has`, `set`, `sort`, `entries`, `keys`, `values`, `forEach`, iteration, and `toString()`. A URL's `searchParams` object is stable and mutations update the URL query; replacing `search` updates the parameter list. Query serialization uses the form-encoding behavior implemented by the existing Rust URL library.
+
+The implementation is deliberately bounded: one URL or query string is capped at 64 KiB, and a parameter list at 16,384 entries. This is a useful web-compatibility slice, not a claim of full WHATWG URL conformance. Kiln still lacks many browser APIs, full event-loop behavior, and broad site isolation.
+
+The Node.js live smoke check on 2026-12-17 loaded the page and reached 30 JavaScript actions; the prior URL and chunk-path errors were gone. One external script was skipped and reported an error because its 656,976-byte response exceeded Kiln's existing 512 KiB per-script limit. Smoke-check completion shows loading, script progression, and layout—not full usability or visual conformance. See the current README for broader limitations.

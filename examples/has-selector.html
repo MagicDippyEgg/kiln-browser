@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+  <title>Kiln relational selector example</title>
+  <style>
+    body { color: #202833; font-size: 16px; line-height: 1.4; background: #ffffff; }
+    h1 { color: #164f91; font-size: 28px; margin: 0 0 12px; }
+    main:has(> .intro) { background: #f1f5f9; padding: 14px; border-radius: 8px; }
+    .card:has(> .badge) { background: #e6f3e8; border: 1px solid #70a77a; padding: 10px; border-radius: 6px; }
+    .status:has(+ .success) { color: #176b2c; }
+    .group:has(.child) { border-left: 4px solid #164f91; padding-left: 10px; }
+    a { color: #0645ad; }
+  </style>
+</head>
+<body>
+  <h1>Relational selectors in Kiln</h1>
+  <main>
+    <p class="intro">The main panel matches because it has a direct-child intro.</p>
+    <section class="card">
+      <strong class="badge">Featured</strong>
+      <p>A card styled with <code>:has(&gt; .badge)</code>.</p>
+    </section>
+    <p class="status">Status turns green because the next element sibling is successful.</p>
+    <p class="success">The adjacent-sibling relation ignores intervening whitespace.</p>
+    <div class="group">
+      <p class="child">This descendant marks its parent group.</p>
+    </div>
+  </main>
+  <p><a href="https://example.com">Open a normal link</a></p>
+</body>
+</html>

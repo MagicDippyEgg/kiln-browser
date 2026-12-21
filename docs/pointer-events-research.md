@@ -1,0 +1,5 @@
+# Research: CSS `pointer-events`
+
+The [MDN `pointer-events` reference](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/pointer-events) documents `auto` and `none` as the relevant HTML-element values for Kiln's current DOM/painting model. The property applies to all elements, is inherited, and has an initial value of `auto`. `none` makes the element itself ineligible as the pointer-event target, letting the hit test continue to content underneath. A descendant can restore targeting with `pointer-events: auto`; events targeting that child still pass through the parent during capture/bubbling. `none` does not remove an element from sequential keyboard focus.
+
+The broader value set (`visiblePainted`, `visibleFill`, `visibleStroke`, `visible`, `painted`, `fill`, `stroke`, `bounding-box`, and `all`) is documented as SVG-only or experimental for HTML; Kiln does not implement SVG. CSS-wide `initial`, `inherit`, and `unset` are also listed. The implementation target is therefore the inherited `auto`/`none` pair plus those CSS-wide keywords, affecting mouse hit-testing only; keyboard focus and visual painting remain unchanged.

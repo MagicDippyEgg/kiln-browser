@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Kiln text spacing subset</title>
+  <style>
+    body { font-family: sans-serif; }
+    .sample { margin: 0.7em 0; }
+    .wide { letter-spacing: 2px; }
+    .tight { letter-spacing: -1px; }
+    .words { word-spacing: 5px; }
+    .parent { letter-spacing: 1px; word-spacing: 2px; }
+  </style>
+</head>
+<body>
+  <h1>Letter and word spacing</h1>
+  <p class="sample">Natural spacing: short words, punctuation, and a sentence.</p>
+  <p class="sample wide">Wide letters: short words, punctuation, and a sentence.</p>
+  <p class="sample tight">Tighter letters use a small negative spacing value.</p>
+  <p class="sample words">Word spacing adds room between these words.</p>
+  <p class="sample parent">Spacing inherits to <span>nested text</span>; <span style="letter-spacing:normal;word-spacing:normal">a span can reset it</span>.</p>
+  <p><a href="#limits">See the approximation notes</a>.</p>
+  <p id="limits">This demo applies spacing per character and U+0020 space; complex-script shaping and percentages are not supported.</p>
+</body>
+</html>

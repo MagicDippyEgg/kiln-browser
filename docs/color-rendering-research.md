@@ -1,0 +1,9 @@
+# CSS color rendering research
+
+[CSS Color Module Level 4](https://www.w3.org/TR/css-color-4/) defines the standard color forms used by current CSS: named colors, `transparent`, `currentColor`, hexadecimal colors, and functional colors. Its named-color table defines 148 opaque CSS names, including spelling aliases such as `gray`/`grey` and `aqua`/`cyan`. Hex colors use 3, 4, 6, or 8 hexadecimal digits; the final nibble or byte in the 4- and 8-digit forms is alpha.
+
+The standard supports both legacy comma-separated and modern space-separated `rgb()`/`rgba()` and `hsl()`/`hsla()` forms. Modern syntax separates alpha with `/`; alpha may be a number or percentage, defaults to opaque, and values outside 0–1 are clamped. RGB channels may be numbers or percentages. HSL uses a hue number interpreted as degrees or an angle (`deg`, `grad`, `rad`, or `turn`), followed by saturation and lightness percentages. `currentColor` resolves to the element's computed text color when used by color-bearing properties.
+
+Kiln now parses the 148 named colors, `transparent`, 3/4/6/8-digit hex, and comma- or space-separated RGB/HSL forms with optional alpha. It quantizes to 8-bit sRGB and composites alpha on text, color backgrounds, rounded fills, and borders. `background` is still limited to a color value rather than gradients or image layers. This implementation does not yet cover system colors, `hwb()`, `lab()`/`lch()`, `oklab()`/`oklch()`, `color()`, `color-mix()`, missing `none` components, or the `opacity` property and group compositing.
+
+See the normative syntax and conversion rules in [CSS Color Module Level 4](https://www.w3.org/TR/css-color-4/), especially the color syntax, hexadecimal notation, RGB, and HSL sections. Regression coverage is in `src/css.rs` and `src/paint.rs`; the local visual exercise is [`../examples/colors.html`](../examples/colors.html).
