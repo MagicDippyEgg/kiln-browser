@@ -97,6 +97,64 @@ pub(crate) fn enable_progressive_images() {
     PROGRESSIVE_IMAGES.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// User settings (the shell's Settings page). Both default to on.
+static SCRIPTS_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static IMAGES_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn scripts_enabled() -> bool {
+    SCRIPTS_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_scripts_enabled(enabled: bool) {
+    SCRIPTS_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn images_enabled() -> bool {
+    IMAGES_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_images_enabled(enabled: bool) {
+    IMAGES_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// With JavaScript off, `<noscript>` content renders like ordinary markup.
+fn unwrap_noscript(source: &str) -> String {
+    let lower = source.to_ascii_lowercase();
+    let mut out = String::with_capacity(source.len());
+    let mut last = 0;
+    let mut i = 0;
+    while let Some(pos) = lower[i..].find("noscript") {
+        let at = i + pos;
+        let open = at >= 1 && &lower[at - 1..at] == "<";
+        let close = at >= 2 && &lower[at - 2..at] == "</";
+        let boundary = lower[at + 8..].chars().next().is_none_or(|c| c == '>' || c.is_whitespace() || c == '/');
+        if (open || close) && boundary {
+            out.push_str(&source[last..at]);
+            out.push_str("div");
+            last = at + 8;
+        }
+        i = at + 8;
+    }
+    out.push_str(&source[last..]);
+    out
+}
+
+/// Neutralize every script: unknown-type <script>s never run, and inline
+/// event handler attributes are dropped.
+fn disable_scripts(document: &mut Document) {
+    for node in document.nodes.iter_mut() {
+        let NodeKind::Element { tag } = &node.kind else { continue };
+        let is_script = tag.eq_ignore_ascii_case("script");
+        node.attrs.retain(|(name, _)| {
+            !(name.len() > 2 && name[..2].eq_ignore_ascii_case("on"))
+                && !(is_script && name.eq_ignore_ascii_case("type"))
+        });
+        if is_script {
+            node.attrs.push(("type".into(), "text/x-kiln-disabled".into()));
+        }
+    }
+}
+
 const IMAGE_THREAD_STACK: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,7 +592,14 @@ fn load_page_from_resource_once(
             eprintln!("[trace] {name}: {:.0} ms", phase_start.elapsed().as_secs_f64() * 1000.0);
         }
     };
+    let scripts_on = scripts_enabled();
+    if !scripts_on {
+        source = unwrap_noscript(&source);
+    }
     let mut document = html::parse(&source);
+    if !scripts_on {
+        disable_scripts(&mut document);
+    }
     mark("parse");
     if trace {
         eprintln!("[trace] source bytes={} links={}", source.len(), document.elements_by_tag("link").len());
@@ -1753,7 +1818,7 @@ fn load_images_inner(
         }
     }
 
-    let mut next_job = if network { 0 } else { jobs.len() };
+    let mut next_job = if network && images_enabled() { 0 } else { jobs.len() };
     while next_job < jobs.len() {
         let page_remaining = MAX_PAGE_IMAGE_BYTES.saturating_sub(encoded_bytes);
         if page_remaining == 0 {

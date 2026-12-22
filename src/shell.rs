@@ -24,6 +24,15 @@ const MAX_CACHED_PAGES_PER_TAB: usize = 6;
 const MAX_CLOSED_TABS: usize = 20;
 const LOAD_THREAD_STACK: usize = 32 * 1024 * 1024;
 const NEW_TAB_URL: &str = "kiln://newtab";
+const SETTINGS_URL: &str = "kiln://settings";
+const HISTORY_URL: &str = "kiln://history";
+const ABOUT_URL: &str = "kiln://about";
+const MAX_GLOBAL_HISTORY: usize = 1000;
+const MENU_W: f32 = 268.0;
+const MENU_ITEM_H: f32 = 32.0;
+const MENU_SEPARATOR_H: f32 = 9.0;
+const MENU_PAD: f32 = 6.0;
+const MENU_BUTTON_R: f32 = 17.0;
 const SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 
 const TABSTRIP_BG: u32 = 0x00dd_e1e6;
@@ -443,7 +452,36 @@ enum ChromeHit {
     Reload,
     Home,
     Address,
+    Menu,
     Scrollbar,
+}
+
+/// Entries of the toolbar's "⋮" menu.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MenuAction {
+    NewTab,
+    ReopenTab,
+    History,
+    CopyLink,
+    ViewSource,
+    Settings,
+    About,
+    Exit,
+}
+
+#[derive(Clone, Copy)]
+struct MenuEntry {
+    /// None draws a separator line.
+    action: Option<MenuAction>,
+    label: &'static str,
+    shortcut: &'static str,
+    enabled: bool,
+}
+
+struct MenuRow {
+    top: f32,
+    height: f32,
+    entry: MenuEntry,
 }
 
 struct Drag {
@@ -467,6 +505,12 @@ pub(crate) struct Shell {
     scroll_drag: Option<Drag>,
     clipboard: Clipboard,
     closed_tabs: Vec<String>,
+    /// Every page visited this session, oldest first: (url, title).
+    global_history: Vec<(String, String)>,
+    menu_open: bool,
+    menu_hover: Option<usize>,
+    /// Write settings changes to disk (the interactive browser only).
+    persist_settings: bool,
     started: Instant,
     dirty: bool,
     quit: bool,
@@ -508,7 +552,9 @@ pub(crate) fn run_browser(start: String, font: Font) -> Result<(), String> {
         sup: false,
     }));
 
+    load_settings();
     let mut shell = Shell::new(font, DEFAULT_W, DEFAULT_H);
+    shell.persist_settings = true;
     shell.open_tab(start.trim(), true);
 
     let mut frame = Frame::new(DEFAULT_W, DEFAULT_H, TOOLBAR_BG);
@@ -592,6 +638,10 @@ impl Shell {
             scroll_drag: None,
             clipboard: Clipboard::default(),
             closed_tabs: Vec::new(),
+            global_history: Vec::new(),
+            menu_open: false,
+            menu_hover: None,
+            persist_settings: false,
             started: Instant::now(),
             dirty: true,
             quit: false,
@@ -682,8 +732,8 @@ impl Shell {
     fn navigate(&mut self, index: usize, request: NavRequest, kind: NavKind) {
         let request = rewrite_request(request);
         if let NavRequest::Url(url) = &request {
-            if url == NEW_TAB_URL || url == "about:blank" {
-                self.commit_internal(index, url == NEW_TAB_URL, request.clone(), kind);
+            if url == "about:blank" || url.starts_with("kiln://") {
+                self.open_internal(index, url.clone(), kind);
                 return;
             }
         }
@@ -696,6 +746,9 @@ impl Shell {
             .stack_size(LOAD_THREAD_STACK)
             .spawn(move || {
                 let result = match &job {
+                    NavRequest::Url(url) if url.starts_with("view-source:") => {
+                        load_view_source(url, width, &font)
+                    }
                     NavRequest::Url(url) => load_page(url, width, &font),
                     NavRequest::Form { submission, source } => {
                         load_page_from_form(submission, source, width, &font)
@@ -721,26 +774,57 @@ impl Shell {
         self.dirty = true;
     }
 
-    fn commit_internal(&mut self, index: usize, new_tab: bool, request: NavRequest, kind: NavKind) {
-        let html = if new_tab {
-            new_tab_html()
-        } else {
-            String::from("<!doctype html><title>about:blank</title>")
+    /// Show one of the browser's own pages (new tab, settings, history…).
+    fn open_internal(&mut self, index: usize, url: String, kind: NavKind) {
+        let mut url = url;
+        let mut kind = kind;
+        let current = self.tabs[index].url().to_string();
+        if let Some(query) = url.strip_prefix(SETTINGS_URL).and_then(|rest| rest.strip_prefix('?')) {
+            // Only the settings page itself may change settings; a web page
+            // linking here just opens the page.
+            if current.starts_with(SETTINGS_URL) {
+                let query = query.to_string();
+                self.apply_settings_action(&query);
+                if kind == NavKind::Push {
+                    kind = NavKind::Reload;
+                }
+            }
+            url = SETTINGS_URL.into();
+        }
+        let html = match url.as_str() {
+            "about:blank" => String::from("<!doctype html><title>about:blank</title>"),
+            NEW_TAB_URL => new_tab_html(),
+            SETTINGS_URL => settings_html(self.closed_tabs.len(), self.global_history.len()),
+            HISTORY_URL => history_html(&self.global_history),
+            ABOUT_URL => about_html(),
+            _ => error_page_html(&url, "There is no Kiln page with this address."),
         };
-        let url = if new_tab { NEW_TAB_URL } else { "about:blank" };
-        match internal_page(&html, url, self.content_width(), &self.font) {
-            Ok(page) => self.commit_page(index, page, request, kind),
+        match internal_page(&html, &url, self.content_width(), &self.font) {
+            Ok(page) => self.commit_page(index, page, NavRequest::Url(url), kind),
             Err(error) => self.tabs[index].status = error,
         }
     }
 
+    fn apply_settings_action(&mut self, query: &str) {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            match (key.as_ref(), value.as_ref()) {
+                ("images", v) => set_images_enabled(v == "on"),
+                ("javascript", v) => set_scripts_enabled(v == "on"),
+                ("clear", "history") => {
+                    self.global_history.clear();
+                    self.closed_tabs.clear();
+                }
+                ("clear", "cookies") => cookies::clear_all(),
+                _ => {}
+            }
+        }
+        if self.persist_settings {
+            save_settings();
+        }
+    }
+
     fn show_new_tab_page(&mut self, index: usize) {
-        self.commit_internal(
-            index,
-            true,
-            NavRequest::Url(NEW_TAB_URL.into()),
-            NavKind::Push,
-        );
+        self.open_internal(index, NEW_TAB_URL.into(), NavKind::Push);
     }
 
     /// Install a freshly loaded page into a tab, updating its history.
@@ -762,6 +846,18 @@ impl Shell {
                 }
             }
         }
+        if kind == NavKind::Push
+            && !page.url.starts_with("kiln:")
+            && !page.url.starts_with("about:")
+            && !page.url.starts_with("view-source:")
+        {
+            let title = if page.title.trim().is_empty() { page.url.clone() } else { page.title.trim().to_string() };
+            self.global_history.push((page.url.clone(), title));
+            if self.global_history.len() > MAX_GLOBAL_HISTORY {
+                self.global_history.remove(0);
+            }
+        }
+        let tab = &mut self.tabs[index];
         let entry = HistoryEntry {
             url: page.url.clone(),
             title: page.title.clone(),
@@ -1072,6 +1168,44 @@ impl Shell {
         self.dirty = true;
         let index = self.active;
 
+        if self.menu_open {
+            let rows = self.menu_rows();
+            let selectable: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.entry.action.is_some() && row.entry.enabled)
+                .map(|(i, _)| i)
+                .collect();
+            match key {
+                Key::Escape => self.close_menu(),
+                Key::Down | Key::Up | Key::Tab => {
+                    let forward = key == Key::Down || (key == Key::Tab && !shift);
+                    let position = self.menu_hover.and_then(|h| selectable.iter().position(|&i| i == h));
+                    let n = selectable.len().max(1);
+                    let next = match position {
+                        None if forward => 0,
+                        None => n - 1,
+                        Some(p) if forward => (p + 1) % n,
+                        Some(p) => (p + n - 1) % n,
+                    };
+                    self.menu_hover = selectable.get(next).copied();
+                }
+                Key::Enter | Key::NumPadEnter | Key::Space => {
+                    let action = self.menu_hover.and_then(|h| rows.get(h)).and_then(|row| row.entry.action);
+                    self.close_menu();
+                    if let Some(action) = action {
+                        self.run_menu_action(action);
+                    }
+                }
+                _ => {
+                    // Any other key dismisses the menu and acts as usual.
+                    self.close_menu();
+                    self.handle_key(key, input);
+                }
+            }
+            return;
+        }
+
         // Browser-wide shortcuts.
         if ctrl && !alt {
             match key {
@@ -1130,6 +1264,8 @@ impl Shell {
                     self.open_tab("", true);
                     return;
                 }
+                Key::H => return self.run_menu_action(MenuAction::History),
+                Key::U => return self.run_menu_action(MenuAction::ViewSource),
                 _ => {}
             }
         }
@@ -1138,6 +1274,7 @@ impl Shell {
                 Key::Left => return self.go_back(index),
                 Key::Right => return self.go_forward(index),
                 Key::D => return self.focus_address(index),
+                Key::F | Key::E => return self.open_menu(true),
                 Key::Home => {
                     self.navigate(index, NavRequest::Url(NEW_TAB_URL.into()), NavKind::Push);
                     return;
@@ -1487,6 +1624,10 @@ impl Shell {
                     return Some(hit);
                 }
             }
+            let (mx, my) = self.menu_button_center();
+            if (x - mx).abs() <= MENU_BUTTON_R && (y - my).abs() <= MENU_BUTTON_R {
+                return Some(ChromeHit::Menu);
+            }
             let (fx, _, fw, _) = self.address_rect();
             if x >= fx && x < fx + fw {
                 return Some(ChromeHit::Address);
@@ -1529,6 +1670,11 @@ impl Shell {
                 return;
             }
             self.scroll_drag = None;
+        }
+
+        if self.menu_open {
+            self.handle_menu_mouse(mx, my, moved, input);
+            return;
         }
 
         if input.wheel.1.abs() > 0.0 && my as usize >= CHROME_H {
@@ -1610,6 +1756,7 @@ impl Shell {
                 ChromeHit::Home => {
                     self.navigate(index, NavRequest::Url(NEW_TAB_URL.into()), NavKind::Push)
                 }
+                ChromeHit::Menu => self.open_menu(false),
                 ChromeHit::Address => {
                     let (fx, _, _, _) = self.address_rect();
                     let text_x = fx + ADDRESS_TEXT_INSET;
@@ -1779,7 +1926,7 @@ impl Shell {
 
     fn address_rect(&self) -> (f32, f32, f32, f32) {
         let x = 26.0 + 3.0 * 38.0 + 30.0;
-        let w = (self.width as f32 - x - 14.0).max(60.0);
+        let w = (self.width as f32 - x - 14.0 - 2.0 * MENU_BUTTON_R - 6.0).max(60.0);
         (x, (TAB_H + 6) as f32, w, (TOOLBAR_H - 12) as f32)
     }
 
@@ -1797,6 +1944,135 @@ impl Shell {
         Some((track_top, track_h, self.width as f32 - SCROLLBAR_W, thumb_h))
     }
 
+    // -- the "⋮" menu ----------------------------------------------------------
+
+    fn menu_button_center(&self) -> (f32, f32) {
+        (self.width as f32 - 8.0 - MENU_BUTTON_R, (TAB_H + TOOLBAR_H / 2) as f32)
+    }
+
+    fn menu_entries(&self) -> Vec<MenuEntry> {
+        let url = self.tabs[self.active].url();
+        let web_page = url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file:");
+        let item = |action, label, shortcut, enabled| MenuEntry { action: Some(action), label, shortcut, enabled };
+        let separator = MenuEntry { action: None, label: "", shortcut: "", enabled: false };
+        vec![
+            item(MenuAction::NewTab, "New tab", "Ctrl+T", true),
+            item(MenuAction::ReopenTab, "Reopen closed tab", "Ctrl+Shift+T", !self.closed_tabs.is_empty()),
+            separator,
+            item(MenuAction::History, "History", "Ctrl+H", true),
+            separator,
+            item(MenuAction::CopyLink, "Copy page link", "", web_page),
+            item(MenuAction::ViewSource, "View page source", "Ctrl+U", web_page),
+            separator,
+            item(MenuAction::Settings, "Settings", "", true),
+            item(MenuAction::About, "About Kiln", "", true),
+            separator,
+            item(MenuAction::Exit, "Exit", "Ctrl+Q", true),
+        ]
+    }
+
+    /// The menu panel (x, y, w, h) and its rows, in window coordinates.
+    fn menu_layout(&self) -> ((f32, f32, f32, f32), Vec<MenuRow>) {
+        let x = (self.width as f32 - 8.0 - MENU_W).max(4.0);
+        let y = (TAB_H + TOOLBAR_H) as f32 - 4.0;
+        let mut top = y + MENU_PAD;
+        let mut rows = Vec::new();
+        for entry in self.menu_entries() {
+            let height = if entry.action.is_some() { MENU_ITEM_H } else { MENU_SEPARATOR_H };
+            rows.push(MenuRow { top, height, entry });
+            top += height;
+        }
+        ((x, y, MENU_W, top + MENU_PAD - y), rows)
+    }
+
+    fn menu_rows(&self) -> Vec<MenuRow> {
+        self.menu_layout().1
+    }
+
+    fn open_menu(&mut self, from_keyboard: bool) {
+        self.menu_open = true;
+        self.menu_hover = if from_keyboard { Some(0) } else { None };
+        self.hover_link = None;
+        self.dirty = true;
+    }
+
+    fn close_menu(&mut self) {
+        self.menu_open = false;
+        self.menu_hover = None;
+        self.dirty = true;
+    }
+
+    fn handle_menu_mouse(&mut self, mx: f32, my: f32, moved: bool, input: &InputFrame) {
+        let ((x, y, w, h), rows) = self.menu_layout();
+        let inside = mx >= x && mx < x + w && my >= y && my < y + h;
+        let row_at = rows.iter().position(|row| {
+            inside && my >= row.top && my < row.top + row.height && row.entry.action.is_some() && row.entry.enabled
+        });
+        if moved && self.menu_hover != row_at && (row_at.is_some() || inside) {
+            self.menu_hover = row_at;
+            self.dirty = true;
+        }
+        if input.left_pressed || input.middle_pressed {
+            let action = row_at.filter(|_| input.left_pressed).and_then(|i| rows[i].entry.action);
+            if inside && action.is_none() {
+                return; // a click on a separator or padding keeps the menu open
+            }
+            self.close_menu();
+            if let Some(action) = action {
+                self.run_menu_action(action);
+            }
+        }
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction) {
+        let index = self.active;
+        self.dirty = true;
+        match action {
+            MenuAction::NewTab => {
+                self.open_tab("", true);
+            }
+            MenuAction::ReopenTab => {
+                if let Some(url) = self.closed_tabs.pop() {
+                    self.open_tab(&url, true);
+                }
+            }
+            MenuAction::History => self.open_or_switch(HISTORY_URL),
+            MenuAction::Settings => self.open_or_switch(SETTINGS_URL),
+            MenuAction::About => self.open_or_switch(ABOUT_URL),
+            MenuAction::CopyLink => {
+                let url = self.tabs[index].url().to_string();
+                if !url.is_empty() && !url.starts_with("kiln:") {
+                    self.clipboard.copy(&url);
+                    self.tabs[index].status = "Link copied".into();
+                }
+            }
+            MenuAction::ViewSource => {
+                let url = self.tabs[index].url().to_string();
+                if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file:") {
+                    self.open_tab(&format!("view-source:{url}"), true);
+                }
+            }
+            MenuAction::Exit => self.quit = true,
+        }
+    }
+
+    /// Switch to a tab already showing `url`, or open it in a new tab
+    /// (reusing the current tab when it is a blank new-tab page).
+    fn open_or_switch(&mut self, url: &str) {
+        if let Some(existing) = self.tabs.iter().position(|tab| tab.url() == url) {
+            self.activate_tab(existing);
+            self.reload(existing);
+            return;
+        }
+        let index = self.active;
+        if self.tabs[index].url() == NEW_TAB_URL && self.tabs[index].loading.is_none() {
+            self.tabs[index].focus = None;
+            self.navigate(index, NavRequest::Url(url.into()), NavKind::Push);
+        } else {
+            self.open_tab(url, true);
+        }
+    }
+
     // -- rendering ----------------------------------------------------------
 
     pub(crate) fn render(&mut self, frame: &mut Frame) {
@@ -1806,6 +2082,45 @@ impl Shell {
         self.render_tab_strip(frame, time);
         self.render_toolbar(frame, time);
         self.render_status_bubble(frame);
+        if self.menu_open {
+            self.render_menu(frame);
+        }
+    }
+
+    fn render_menu(&self, frame: &mut Frame) {
+        let font = &self.font;
+        let ((x, y, w, h), rows) = self.menu_layout();
+        let radius = 10.0;
+        // Soft drop shadow.
+        for k in 1..=10 {
+            let k = k as f32;
+            fill_rrect(frame, x - k, y - k + 4.0, w + 2.0 * k, h + 2.0 * k, radius + k, 0x0000_0000, 0.014);
+        }
+        fill_rrect(frame, x - 1.0, y - 1.0, w + 2.0, h + 2.0, radius + 1.0, BORDER, 1.0);
+        fill_rrect(frame, x, y, w, h, radius, 0x00ff_ffff, 1.0);
+        let clip = (x as i32, y as i32, (x + w) as i32, (y + h) as i32);
+        for (i, row) in rows.iter().enumerate() {
+            let entry = row.entry;
+            if entry.action.is_none() {
+                let ly = (row.top + row.height / 2.0).floor() as usize;
+                fill_rect(frame, (x + 12.0) as usize, ly, (w - 24.0) as usize, 1, 0x00e4_e7eb);
+                continue;
+            }
+            if self.menu_hover == Some(i) {
+                fill_rrect(frame, x + 6.0, row.top, w - 12.0, row.height, 6.0, BUTTON_HOVER, 1.0);
+            }
+            let cy = row.top + row.height / 2.0;
+            let size = 13.5;
+            let text_y = cy - size * 0.66;
+            let color = if entry.enabled { TEXT } else { ICON_DISABLED };
+            paint::draw_text_clip(frame, entry.label, x + 18.0, text_y, size, color, font, clip, false);
+            if !entry.shortcut.is_empty() {
+                let small = 12.0;
+                let sw = paint::measure_text(entry.shortcut, small, font);
+                let shortcut_color = if entry.enabled { TEXT_MUTED } else { ICON_DISABLED };
+                paint::draw_text_clip(frame, entry.shortcut, x + w - 18.0 - sw, cy - small * 0.66, small, shortcut_color, font, clip, false);
+            }
+        }
     }
 
     /// Scroll the address text horizontally so the caret stays visible.
@@ -1978,6 +2293,17 @@ impl Shell {
                 ChromeHit::Home => draw_home(frame, cx, cy, color),
                 _ => {}
             }
+        }
+
+        // The "⋮" menu button.
+        let (mcx, mcy) = self.menu_button_center();
+        if self.menu_open {
+            fill_circle(frame, mcx, mcy, MENU_BUTTON_R, 0x00e1_e4e8, 1.0);
+        } else if self.hover_chrome == Some(ChromeHit::Menu) {
+            fill_circle(frame, mcx, mcy, MENU_BUTTON_R, BUTTON_HOVER, 1.0);
+        }
+        for dy in [-6.0, 0.0, 6.0] {
+            fill_circle(frame, mcx, mcy + dy, 1.9, ICON, 1.0);
         }
 
         // Address field.
@@ -2182,8 +2508,15 @@ fn link_url(tab: &Tab, link: NodeId) -> Option<String> {
 /// Turn whatever the user typed into the address bar into a request.
 fn interpret_address(input: &str) -> NavRequest {
     let text = input.trim();
-    if text == NEW_TAB_URL || text == "about:blank" {
-        return NavRequest::Url(text.to_string());
+    let lower = text.to_ascii_lowercase();
+    if lower == "about:blank" || lower.starts_with("kiln://") {
+        return NavRequest::Url(lower);
+    }
+    if lower.starts_with("view-source:") {
+        let target = text["view-source:".len()..].trim();
+        if !target.is_empty() {
+            return NavRequest::Url(format!("view-source:{}", normalize_input(target)));
+        }
     }
     if looks_like_url(text) {
         return NavRequest::Url(normalize_input(text));
@@ -2314,6 +2647,171 @@ fn new_tab_html() -> String {
   </div>
 </div></body></html>"#
         .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// The browser's own pages
+// ---------------------------------------------------------------------------
+
+const INTERNAL_PAGE_STYLE: &str = r#"
+  body { margin: 0; background: #f6f7f9; font-family: sans-serif; color: #1f2328; }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 44px 28px 60px; }
+  h1 { font-size: 26px; font-weight: 600; margin: 0 0 22px; }
+  h2 { font-size: 13px; font-weight: 600; color: #6b727b; text-transform: uppercase; letter-spacing: 1px; margin: 28px 0 10px 4px; }
+  .card { background: #ffffff; border: 1px solid #e1e4e8; border-radius: 12px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 16px 20px; border-top: 1px solid #eef0f2; }
+  .row.first { border-top: none; }
+  .label { font-size: 15px; margin: 0 0 3px; }
+  .desc { font-size: 13px; color: #6b727b; margin: 0; line-height: 19px; }
+  .switch { display: block; flex: none; width: 42px; height: 24px; border-radius: 12px; background: #c4c9cf; }
+  .switch.on { background: #2f6fde; }
+  .switch span { display: block; width: 18px; height: 18px; margin: 3px; border-radius: 9px; background: #ffffff; }
+  .switch.on span { margin-left: 21px; }
+  .button { display: block; flex: none; padding: 7px 16px; border: 1px solid #d0d5db; border-radius: 16px; color: #2f6fde;
+            background: #ffffff; text-decoration: none; font-size: 13px; }
+  .muted { color: #6b727b; font-size: 14px; }
+  .entry { display: block; padding: 10px 20px; border-top: 1px solid #eef0f2; text-decoration: none; color: #1f2328; }
+  .entry.first { border-top: none; }
+  .entry b { display: block; font-weight: 400; font-size: 14px; margin-bottom: 2px; }
+  .entry i { display: block; font-style: normal; font-size: 12px; color: #6b727b; }
+"#;
+
+fn switch_row(first: bool, label: &str, desc: &str, key: &str, on: bool) -> String {
+    format!(
+        r#"<div class="row{first}"><div><p class="label">{label}</p><p class="desc">{desc}</p></div><a class="switch{on}" href="kiln://settings?{key}={next}"><span></span></a></div>"#,
+        first = if first { " first" } else { "" },
+        on = if on { " on" } else { "" },
+        next = if on { "off" } else { "on" },
+    )
+}
+
+fn settings_html(closed_tabs: usize, history_len: usize) -> String {
+    let images = switch_row(
+        true,
+        "Load images",
+        "Download pictures on web pages. Turning this off makes pages load faster.",
+        "images",
+        images_enabled(),
+    );
+    let scripts = switch_row(
+        false,
+        "Run JavaScript",
+        "Let pages run scripts. Some sites need it; others load faster and cleaner without.",
+        "javascript",
+        scripts_enabled(),
+    );
+    let remembered = history_len + closed_tabs;
+    format!(
+        r#"<!doctype html><html><head><title>Settings</title><style>{INTERNAL_PAGE_STYLE}</style></head>
+<body><div class="wrap">
+<h1>Settings</h1>
+<h2>Content</h2>
+<div class="card">{images}{scripts}</div>
+<p class="muted" style="margin: 10px 4px 0">Changes apply to pages you open or reload from now on.</p>
+<h2>Privacy</h2>
+<div class="card">
+<div class="row first"><div><p class="label">Clear browsing history</p><p class="desc">{remembered} page(s) remembered this session.</p></div><a class="button" href="kiln://settings?clear=history">Clear</a></div>
+<div class="row"><div><p class="label">Clear cookies</p><p class="desc">Sign out of sites and forget their stored preferences.</p></div><a class="button" href="kiln://settings?clear=cookies">Clear</a></div>
+</div>
+<h2>Search</h2>
+<div class="card"><div class="row first"><div><p class="label">Search engine</p><p class="desc">Searches from the address bar use DuckDuckGo (HTML edition).</p></div></div></div>
+</div></body></html>"#
+    )
+}
+
+fn history_html(history: &[(String, String)]) -> String {
+    let mut entries = String::new();
+    let mut seen = std::collections::HashSet::new();
+    for (url, title) in history.iter().rev() {
+        if !seen.insert(url.as_str()) {
+            continue;
+        }
+        entries.push_str(&format!(
+            r#"<a class="entry{first}" href="{href}"><b>{title}</b><i>{host}</i></a>"#,
+            first = if seen.len() == 1 { " first" } else { "" },
+            href = escape_html(url),
+            title = escape_html(title),
+            host = escape_html(&pretty_host(url)),
+        ));
+    }
+    let body = if entries.is_empty() {
+        r#"<p class="muted">Pages you visit will show up here.</p>"#.to_string()
+    } else {
+        format!(r#"<div class="card">{entries}</div>"#)
+    };
+    format!(
+        r#"<!doctype html><html><head><title>History</title><style>{INTERNAL_PAGE_STYLE}</style></head>
+<body><div class="wrap"><h1>History</h1>{body}</div></body></html>"#
+    )
+}
+
+fn about_html() -> String {
+    format!(
+        r#"<!doctype html><html><head><title>About Kiln</title><style>{INTERNAL_PAGE_STYLE}
+  .mark {{ font-size: 44px; font-weight: 700; letter-spacing: -2px; color: #e8590c; margin: 0; }}
+</style></head>
+<body><div class="wrap">
+<p class="mark">kiln</p>
+<p class="muted">Version {version}</p>
+<div class="card" style="margin-top: 24px">
+<div class="row first"><div><p class="label">A browser with a hand-built engine</p><p class="desc">Kiln parses HTML, runs the CSS cascade, lays out pages and paints them with its own code, written in Rust. JavaScript runs on QuickJS.</p></div></div>
+<div class="row"><div><p class="label">Source code</p><p class="desc">github.com/MagicDippyEgg/kiln-browser</p></div><a class="button" href="https://github.com/MagicDippyEgg/kiln-browser">Open</a></div>
+</div>
+</div></body></html>"#,
+        version = env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// Fetch a page and show its markup as text.
+fn load_view_source(address: &str, width: f32, font: &Font) -> Result<Page, String> {
+    let target = address.trim_start_matches("view-source:");
+    let resource = fetch_resource(target, FETCH_LIMIT)?;
+    let text = encoding::decode_html(&resource.bytes, resource.content_type.as_deref());
+    let html = format!(
+        r#"<!doctype html><html><head><title>view-source:{title}</title>
+<style>body {{ margin: 0; background: #ffffff; }}
+pre {{ margin: 0; padding: 12px 16px; font-family: monospace; font-size: 13px; line-height: 19px; color: #1f2328; white-space: pre-wrap; overflow-wrap: anywhere; }}</style>
+</head><body><pre>{source}</pre></body></html>"#,
+        title = escape_html(target),
+        source = escape_html(&text),
+    );
+    internal_page(&html, address, width, font)
+}
+
+// ---------------------------------------------------------------------------
+// Settings persistence
+// ---------------------------------------------------------------------------
+
+fn settings_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))?;
+    Some(base.join("kiln-browser").join("settings.conf"))
+}
+
+fn load_settings() {
+    let Some(text) = settings_path().and_then(|path| std::fs::read_to_string(path).ok()) else { return };
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            let on = value.trim() == "on";
+            match key.trim() {
+                "images" => set_images_enabled(on),
+                "javascript" => set_scripts_enabled(on),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn save_settings() {
+    let Some(path) = settings_path() else { return };
+    let flag = |on: bool| if on { "on" } else { "off" };
+    let text = format!("images={}\njavascript={}\n", flag(images_enabled()), flag(scripts_enabled()));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, text);
 }
 
 fn error_page_html(target: &str, error: &str) -> String {
@@ -2932,6 +3430,53 @@ mod tests {
         assert_eq!(next, 3);
         field.move_to(next, true);
         assert_eq!(field.selected_text(), Some("abc"));
+    }
+
+    #[test]
+    fn only_the_settings_page_can_change_settings() {
+        let font = crate::paint::load_default_font().unwrap();
+        let mut shell = Shell::new(font, 800, 600);
+        shell.open_tab("about:blank", true);
+        shell.global_history.push(("https://example.com/".into(), "Example".into()));
+        // A link from any other page only opens the settings page.
+        shell.navigate(0, NavRequest::Url("kiln://settings?clear=history".into()), NavKind::Push);
+        assert_eq!(shell.tabs[0].url(), SETTINGS_URL);
+        assert_eq!(shell.global_history.len(), 1);
+        // From the settings page itself the action applies, in place.
+        let depth = shell.tabs[0].history.len();
+        shell.navigate(0, NavRequest::Url("kiln://settings?clear=history".into()), NavKind::Push);
+        assert!(shell.global_history.is_empty());
+        assert_eq!(shell.tabs[0].history.len(), depth);
+    }
+
+    #[test]
+    fn menu_opens_from_its_button_and_runs_entries() {
+        let font = crate::paint::load_default_font().unwrap();
+        let mut shell = Shell::new(font, 900, 600);
+        shell.open_tab("", true);
+        let (bx, by) = shell.menu_button_center();
+        assert_eq!(shell.chrome_hit(bx, by), Some(ChromeHit::Menu));
+        let click = |x: f32, y: f32| InputFrame {
+            mouse: Some((x, y)),
+            left_pressed: true,
+            left_down: true,
+            ..InputFrame::default()
+        };
+        shell.handle_input(&click(bx, by));
+        assert!(shell.menu_open);
+        let (_, rows) = shell.menu_layout();
+        let settings = rows.iter().find(|row| row.entry.action == Some(MenuAction::Settings)).unwrap();
+        let (x, y) = (shell.width as f32 - 100.0, settings.top + 4.0);
+        shell.handle_input(&InputFrame { mouse: Some((x, y)), ..InputFrame::default() });
+        shell.handle_input(&click(x, y));
+        assert!(!shell.menu_open);
+        // The blank new-tab page is reused for Settings.
+        assert_eq!(shell.tabs.len(), 1);
+        assert_eq!(shell.tabs[0].url(), SETTINGS_URL);
+        // A click outside the open menu just closes it.
+        shell.open_menu(true);
+        shell.handle_input(&click(20.0, 400.0));
+        assert!(!shell.menu_open);
     }
 
     #[test]

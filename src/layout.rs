@@ -1625,6 +1625,10 @@ impl<'a> Flow<'a> {
                 );
                 placed += count;
             }
+        } else if allow_wrap {
+            // pre-wrap words wrap like normal text: whole words move to the
+            // next line, and only words wider than a line break inside.
+            self.word_boxes(id, run, style, link, true, result);
         } else {
             let width = run.chars().map(|ch| self.advance(ch, style)).sum();
             self.push_text_box(id, run.to_string(), width, style, link, result);
@@ -4968,6 +4972,28 @@ mod tests {
         assert!((rect("neg").x - (8.0 + 150.0)).abs() < 0.5, "{:?}", rect("neg"));
         assert!((rect("auto").x - (container_x + 100.0)).abs() < 0.5, "{:?}", rect("auto"));
         assert!((rect("auto").y - (8.0 + 100.0)).abs() < 0.5, "{:?}", rect("auto"));
+    }
+
+    #[test]
+    fn pre_wrap_text_wraps_words_at_the_line_edge() {
+        let text = "alpha ".repeat(40) + &"x".repeat(200);
+        let html = format!(r#"<body style="margin:0"><pre style="white-space:pre-wrap;width:300px;margin:0">{text}</pre>"#);
+        let doc = crate::html::parse(&html);
+        let styles = crate::css::compute_styles_for_viewport(&doc, 800.0);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 800.0, &font);
+        fn walk(node: &LayoutBox, out: &mut Vec<Rect>) {
+            if node.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                out.push(node.rect);
+            }
+            node.children.iter().for_each(|child| walk(child, out));
+        }
+        let mut words = Vec::new();
+        walk(&tree, &mut words);
+        assert!(words.len() > 40);
+        for rect in words {
+            assert!(rect.x + rect.width <= 300.5, "word overflows: {rect:?}");
+        }
     }
 
     #[test]

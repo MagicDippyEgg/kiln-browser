@@ -16,6 +16,8 @@ Kiln is a Linux browser prototype whose **HTML-to-pixels rendering engine is new
 - **Search.** Text that doesn't look like a URL is searched on [DuckDuckGo's HTML endpoint](https://html.duckduckgo.com/html/). The search is a form POST, because that endpoint answers GET queries with a bot challenge. A GET to `html.duckduckgo.com/html?q=…` is also rewritten to a POST.
 - **Other UI.** Clear error pages, a new-tab page with quick links, site badges, and a status bubble that shows the hovered link's URL. There is also an overlay scrollbar you can drag, plus focus rings and a caret in page text fields.
 - **Other shortcuts.** `F5`/`Ctrl+R` reload; `Alt+←/→` or `Backspace` go back and forward; `Alt+Home` opens the new-tab page; `Ctrl+Q` quits.
+- **Browser menu.** The `⋮` button at the right of the toolbar (or `Alt+F` / `Alt+E`) opens a menu with New tab, Reopen closed tab, History (`Ctrl+H`), Copy page link, View page source (`Ctrl+U`), Settings, About and Exit. It works with the mouse or the arrow keys, Enter and Escape.
+- **Settings** (`kiln://settings`). Turn image loading and JavaScript on or off, clear this session's history, or clear cookies. The toggles are saved to `~/.config/kiln-browser/settings.conf`. `kiln://history` lists pages visited this session, and `view-source:URL` shows a page's markup.
 
 A headless driver scripts the same shell for testing and screenshots:
 

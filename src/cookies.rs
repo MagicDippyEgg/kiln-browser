@@ -13,6 +13,13 @@ fn shared_store() -> &'static Mutex<CookieStore> {
     STORE.get_or_init(|| Mutex::new(CookieStore::default()))
 }
 
+/// Forget every stored cookie (Settings → Clear cookies).
+pub(crate) fn clear_all() {
+    if let Ok(mut store) = shared_store().lock() {
+        store.clear();
+    }
+}
+
 fn acceptable_cookie(input: &str, request_url: &Url, allow_http_only: bool) -> bool {
     if input.len() > MAX_COOKIE_BYTES {
         return false;
