@@ -10,6 +10,7 @@ mod model;
 mod paint;
 mod shell;
 mod srcset;
+mod svg;
 mod url_api;
 
 use image::ImageMap;
@@ -40,6 +41,8 @@ const CSS_LIMIT: usize = 1024 * 1024;
 const SCRIPT_FETCH_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 const SCRIPT_FETCH_TOTAL_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_PAGE_SCRIPT_FETCHES: usize = 12;
+const MAX_PAGE_BACKGROUND_IMAGES: usize = 48;
+const MAX_PAGE_INLINE_SVGS: usize = 200;
 const MAX_PAGE_IMAGES: usize = 32;
 const MAX_PAGE_STYLESHEETS: usize = 6;
 const MAX_PAGE_STYLESHEET_ATTEMPTS: usize = 24;
@@ -590,14 +593,15 @@ fn load_page_from_resource_once(
     let duckduckgo_search_results =
         source_has_duckduckgo_search_results || document_has_duckduckgo_search_results(&document);
     let base_url = resolve_document_base_url(&document, &final_url);
-    let images = load_images(&document, base_url.as_str(), viewport_width);
+    let styles = css::compute_styles_for_viewport(&document, viewport_width);
+    let images =
+        load_images_with_styles(&document, base_url.as_str(), viewport_width, Some(&styles));
     let title = document
         .elements_by_tag("title")
         .first()
         .map(|&id| document.text_content(id).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| final_url.clone());
-    let styles = css::compute_styles_for_viewport(&document, viewport_width);
     let tree =
         layout::layout_document_with_images(&document, &styles, viewport_width, font, &images);
     let images_loaded = images.values().filter(|image| image.is_some()).count();
@@ -1231,6 +1235,15 @@ struct ImageFetchJob {
 }
 
 fn load_images(doc: &Document, document_url: &str, viewport_width: f32) -> ImageMap {
+    load_images_with_styles(doc, document_url, viewport_width, None)
+}
+
+fn load_images_with_styles(
+    doc: &Document,
+    document_url: &str,
+    viewport_width: f32,
+    styles: Option<&[crate::model::ComputedStyle]>,
+) -> ImageMap {
     let mut images = ImageMap::new();
     let Ok(base) = Url::parse(document_url) else {
         return images;
@@ -1294,6 +1307,74 @@ fn load_images(doc: &Document, document_url: &str, viewport_width: f32) -> Image
         });
     }
 
+    // CSS background images, keyed separately from <img> entries.
+    if let Some(styles) = styles {
+        let mut backgrounds = 0usize;
+        for (id, style) in styles.iter().enumerate() {
+            let Some(src) = style.background_image.as_deref() else {
+                continue;
+            };
+            if style.display == crate::model::Display::None || inside_template(doc, id) {
+                continue;
+            }
+            if backgrounds >= MAX_PAGE_BACKGROUND_IMAGES {
+                break;
+            }
+            let key_id = crate::image::background_key(id);
+            images.insert(key_id, None);
+            let Some(target) = resolve_subresource_url(&base, src) else {
+                continue;
+            };
+            backgrounds += 1;
+            let key = target.to_string();
+            if let Some(&job_index) = job_by_url.get(&key) {
+                jobs[job_index].node_ids.push(key_id);
+                continue;
+            }
+            job_by_url.insert(key.clone(), jobs.len());
+            jobs.push(ImageFetchJob {
+                key,
+                https_only: base.scheme() == "https",
+                node_ids: vec![key_id],
+            });
+        }
+    }
+
+    // Inline <svg> elements: serialize and rasterize at their CSS size.
+    if let Some(styles) = styles {
+        let mut rasterized = 0usize;
+        for id in doc.elements_by_tag("svg") {
+            if rasterized >= MAX_PAGE_INLINE_SVGS || inside_template(doc, id) {
+                continue;
+            }
+            let nested = std::iter::successors(doc.nodes[id].parent, |&p| doc.nodes[p].parent)
+                .any(|p| doc.tag_name(p).is_some_and(|t| t.eq_ignore_ascii_case("svg")));
+            let Some(style) = styles.get(id) else { continue };
+            if nested || style.display == crate::model::Display::None {
+                continue;
+            }
+            rasterized += 1;
+            let css_px = |w: crate::model::Width| match w {
+                crate::model::Width::Px(v) if v > 0.0 => Some(v),
+                _ => None,
+            };
+            let attr_px = |name: &str| {
+                doc.attr(id, name)
+                    .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            };
+            let width = css_px(style.width).or_else(|| attr_px("width"));
+            let height = style.height.filter(|h| *h > 0.0).or_else(|| attr_px("height"));
+            let markup = svg::serialize_inline(doc, id, style.color);
+            let target = match (width, height) {
+                (None, None) => None,
+                (w, h) => Some((w.unwrap_or(0.0), h.unwrap_or(0.0))),
+            };
+            let decoded = svg::rasterize(markup.as_bytes(), target).ok().map(Arc::new);
+            images.insert(id, decoded);
+        }
+    }
+
     let mut next_job = 0;
     while next_job < jobs.len() {
         let page_remaining = MAX_PAGE_IMAGE_BYTES.saturating_sub(encoded_bytes);
@@ -1347,6 +1428,25 @@ fn load_images(doc: &Document, document_url: &str, viewport_width: f32) -> Image
         next_job = end_job;
     }
     images
+}
+
+/// Resolve and police a subresource URL the same way `<img>` sources are.
+fn resolve_subresource_url(base: &Url, src: &str) -> Option<Url> {
+    let mut target = base.join(src).ok()?;
+    let allowed = match base.scheme() {
+        "file" => matches!(target.scheme(), "file" | "http" | "https"),
+        "http" => matches!(target.scheme(), "http" | "https"),
+        "https" => target.scheme() == "https",
+        _ => false,
+    };
+    if !allowed {
+        return None;
+    }
+    target.set_fragment(None);
+    if target.scheme() != "file" {
+        target = validate_http_url(target).ok()?;
+    }
+    Some(target)
 }
 
 fn content_type_for_file(path: &std::path::Path) -> Option<String> {
@@ -1422,6 +1522,8 @@ fn load_external_stylesheets(doc: &mut Document, base_url: &str) -> usize {
             }
             let css =
                 encoding::decode_stylesheet(&resource.bytes, resource.content_type.as_deref());
+            let sheet_url = Url::parse(&resource.final_url).unwrap_or_else(|_| base.clone());
+            let css = resolve_css_imports(&css, &sheet_url, base.scheme() == "https", 0);
             if insert_style_after(doc, *link, &css) {
                 loaded += 1;
             }
@@ -1431,6 +1533,74 @@ fn load_external_stylesheets(doc: &mut Document, base_url: &str) -> usize {
         }
     }
     loaded
+}
+
+/// Inline a stylesheet's leading `@import` rules (two levels deep at most)
+/// and make its `url()` references absolute against the sheet's own URL.
+fn resolve_css_imports(css: &str, sheet_url: &Url, https_only: bool, depth: usize) -> String {
+    let mut imported = String::new();
+    let mut rest = css.trim_start_matches('\u{feff}');
+    let mut fetched = 0;
+    loop {
+        let trimmed = rest.trim_start();
+        let lower: String = trimmed.chars().take(8).collect::<String>().to_ascii_lowercase();
+        if lower.starts_with("@charset") {
+            match trimmed.find(';') {
+                Some(end) => {
+                    rest = &trimmed[end + 1..];
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if !lower.starts_with("@import") {
+            break;
+        }
+        let Some(end) = trimmed.find(';') else { break };
+        let rule = trimmed[7..end].trim();
+        rest = &trimmed[end + 1..];
+        let (target, media) = if let Some(url) = rule
+            .split_whitespace()
+            .next()
+            .and_then(css::css_url_token)
+        {
+            let after = rule[rule.find(')').map_or(rule.len(), |i| i + 1)..].trim();
+            (url, after.to_string())
+        } else if let Some(quote) = rule.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let inner = &rule[1..];
+            let close = inner.find(quote).unwrap_or(inner.len());
+            (inner[..close].to_string(), inner.get(close + 1..).unwrap_or("").trim().to_string())
+        } else {
+            continue;
+        };
+        if depth >= 2 || fetched >= 8 {
+            continue;
+        }
+        let Some(url) = resolve_subresource_url(sheet_url, &target) else { continue };
+        fetched += 1;
+        let Ok(resource) = fetch_resources_bounded(&[(url.to_string(), CSS_LIMIT, https_only)])
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Err("no response".into()))
+        else {
+            continue;
+        };
+        if !(200..300).contains(&resource.status) {
+            continue;
+        }
+        let text = encoding::decode_stylesheet(&resource.bytes, resource.content_type.as_deref());
+        let child_url = Url::parse(&resource.final_url).unwrap_or(url);
+        let body = resolve_css_imports(&text, &child_url, https_only, depth + 1);
+        let media = media.trim().trim_start_matches("layer").trim();
+        if media.is_empty() || media.eq_ignore_ascii_case("all") {
+            imported.push_str(&body);
+        } else {
+            imported.push_str(&format!("@media {media} {{\n{body}\n}}"));
+        }
+        imported.push('\n');
+    }
+    imported.push_str(&css::absolutize_css_urls(rest, sheet_url));
+    imported
 }
 
 fn insert_style_after(doc: &mut Document, link: usize, css: &str) -> bool {

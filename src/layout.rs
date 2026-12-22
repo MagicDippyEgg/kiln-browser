@@ -619,6 +619,16 @@ impl<'a> Flow<'a> {
             .unwrap_or_else(ComputedStyle::initial)
     }
 
+    /// Replaced image elements: `<img>`, and outermost inline `<svg>` (which
+    /// the loader rasterizes into the page's image map).
+    fn is_img(&self, id: NodeId) -> bool {
+        match self.doc.tag_name(id) {
+            Some(tag) if tag.eq_ignore_ascii_case("img") => true,
+            Some(tag) if tag.eq_ignore_ascii_case("svg") => self.images.contains_key(&id),
+            _ => false,
+        }
+    }
+
     fn tag_is(&self, id: NodeId, expected: &str) -> bool {
         self.doc
             .tag_name(id)
@@ -896,15 +906,15 @@ impl<'a> Flow<'a> {
                 width + decorations
             };
         }
-        if self.tag_is(id, "img") {
+        if self.is_img(id) {
             let natural = self
                 .images
                 .get(&id)
                 .and_then(|entry| entry.as_deref())
                 .map(|image| {
-                    let w = image.width as f32;
+                    let w = image.css_width();
                     match style.height {
-                        Some(h) if image.height > 0 => h * w / image.height as f32,
+                        Some(h) if image.height > 0 => h * w / image.css_height(),
                         _ => w,
                     }
                 })
@@ -997,7 +1007,7 @@ impl<'a> Flow<'a> {
         };
         style.float = Float::None;
         style.margin_auto = [false; 4];
-        let is_img = self.tag_is(id, "img");
+        let is_img = self.is_img(id);
         if !is_img && self.control_kind(id).is_none() && resolve_width(style.width, available_border).is_none() {
             let preferred = self.max_content_width(id, 0).min(available_border).max(0.0);
             let decorations = style.padding[1].max(0.0)
@@ -1102,7 +1112,7 @@ impl<'a> Flow<'a> {
         let is_element = self.doc.tag_name(node.node).is_some();
         let atomic = is_element
             && (matches!(node.style.display, Display::InlineBlock | Display::InlineFlex)
-                || (self.tag_is(node.node, "img") && node.text.is_none())
+                || (self.is_img(node.node) && node.text.is_none())
                 || (node.control.is_some() && node.text.is_none()));
         atomic.then(|| node.rect.y - node.style.margin[0].max(0.0))
     }
@@ -1111,7 +1121,7 @@ impl<'a> Flow<'a> {
         matches!(self.style(id).display, Display::InlineBlock | Display::InlineFlex)
             && matches!(self.doc.nodes.get(id).map(|n| &n.kind), Some(NodeKind::Element { .. }))
             && self.control_kind(id).is_none()
-            && !self.tag_is(id, "img")
+            && !self.is_img(id)
     }
 
     fn is_float(&self, id: NodeId) -> bool {
@@ -1545,8 +1555,8 @@ impl<'a> Flow<'a> {
         let mut content_height = css_height.or(attr_height);
 
         if let Some(image) = asset {
-            let natural_width = image.width as f32;
-            let natural_height = image.height as f32;
+            let natural_width = image.css_width();
+            let natural_height = image.css_height();
             let ratio = natural_width / natural_height;
             match (content_width, content_height) {
                 (Some(width), Some(height)) => {
@@ -1909,10 +1919,7 @@ impl<'a> Flow<'a> {
         }
         let start_x = self.x;
         let start_y = self.y;
-        if self
-            .doc
-            .tag_name(id)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+        if self.is_img(id)
         {
             return self.image_node(
                 id,
@@ -2100,18 +2107,15 @@ impl<'a> Flow<'a> {
             .and_then(|entry| entry.as_deref())
             .map(|image| {
                 if horizontal {
-                    image.width
+                    image.css_width()
                 } else {
-                    image.height
+                    image.css_height()
                 }
             });
         let html_size = html_dimension(self.doc, id, if horizontal { "width" } else { "height" });
-        let content = if self
-            .doc
-            .tag_name(id)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+        let content = if self.is_img(id)
         {
-            image_size.map(|v| v as f32).or(html_size).unwrap_or(16.0)
+            image_size.or(html_size).unwrap_or(16.0)
         } else if horizontal {
             text_width
         } else {
@@ -2162,7 +2166,7 @@ impl<'a> Flow<'a> {
                     }
                 }
                 Some(NodeKind::Element { .. }) => {
-                    if self.tag_is(node, "img") || self.control_kind(node).is_some() {
+                    if self.is_img(node) || self.control_kind(node).is_some() {
                         best = best.max(self.max_content_width(node, depth));
                         continue;
                     }
@@ -2237,10 +2241,7 @@ impl<'a> Flow<'a> {
         content_width: f32,
         forced: ComputedStyle,
     ) -> LayoutBox {
-        if self
-            .doc
-            .tag_name(child)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+        if self.is_img(child)
         {
             self.image_node(child, inherited_link, content_width, Some(forced), false)
         } else {
@@ -2784,10 +2785,7 @@ impl<'a> Flow<'a> {
                     }
                 }
             }
-            let mut item = if self
-                .doc
-                .tag_name(child)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+            let mut item = if self.is_img(child)
             {
                 self.image_node(
                     child,
@@ -3137,7 +3135,7 @@ impl<'a> Flow<'a> {
             if matches!(item_style.width, Width::Auto)
                 && style.justify_items != AlignItems::Stretch
                 && self.control_kind(placement.node).is_none()
-                && !self.tag_is(placement.node, "img")
+                && !self.is_img(placement.node)
             {
                 let text = self.doc.text_content(placement.node);
                 if !text.is_empty() {
@@ -3319,10 +3317,7 @@ impl<'a> Flow<'a> {
         if self.tag_is(id, "table") {
             return self.table_node(id, inherited_link, available);
         }
-        if self
-            .doc
-            .tag_name(id)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+        if self.is_img(id)
         {
             return self.image_node(id, inherited_link, available, Some(style), false);
         }
@@ -3834,6 +3829,7 @@ mod tests {
         images.insert(
             id,
             Some(Arc::new(DecodedImage {
+            density: 1.0,
                 width,
                 height,
                 rgba: vec![255; width as usize * height as usize * 4],
@@ -4777,6 +4773,7 @@ mod tests {
             images.insert(
                 id,
                 Some(Arc::new(DecodedImage {
+            density: 1.0,
                     width: 120,
                     height: 60,
                     rgba: vec![255; 120 * 60 * 4],
@@ -4960,6 +4957,7 @@ mod tests {
             images.insert(
                 id,
                 Some(Arc::new(DecodedImage {
+            density: 1.0,
                     width: 120,
                     height: 60,
                     rgba: vec![255; 120 * 60 * 4],
@@ -5492,11 +5490,19 @@ pub fn layout_document_with_images(
         link: None,
         children,
     };
+    // The initial containing block has the viewport's dimensions, not the
+    // document's, so `top: 24%` on an absolute element means 24% of the
+    // window height.
+    let viewport_height = crate::css::viewport_size().1;
     let viewport = Rect {
         x: 0.0,
         y: 0.0,
         width,
-        height,
+        height: if viewport_height.is_finite() && viewport_height > 0.0 {
+            viewport_height
+        } else {
+            height
+        },
     };
     apply_positions(&mut root, viewport, viewport, viewport);
     root

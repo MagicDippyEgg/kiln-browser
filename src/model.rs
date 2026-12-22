@@ -564,6 +564,22 @@ impl ObjectPosition {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackgroundLength {
+    Auto,
+    Px(f32),
+    /// Fraction of the background positioning area (0.5 = 50%).
+    Percent(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackgroundSize {
+    Auto,
+    Cover,
+    Contain,
+    Explicit(BackgroundLength, BackgroundLength),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GradientStop {
     pub color: u32,
@@ -732,6 +748,12 @@ pub struct ComputedStyle {
     pub color: u32,
     pub background: Option<u32>,
     pub background_gradient: Option<LinearGradient>,
+    /// `url(...)` of the background image layer, absolutized where possible.
+    pub background_image: Option<String>,
+    pub background_size: BackgroundSize,
+    pub background_position: ObjectPosition,
+    /// (repeat-x, repeat-y)
+    pub background_repeat: (bool, bool),
     /// Paint opacity for this element and its rendered subtree; it is not inherited.
     pub opacity: f32,
     pub object_fit: ObjectFit,
@@ -819,6 +841,13 @@ impl ComputedStyle {
             color: 0x000000,
             background: None,
             background_gradient: None,
+            background_image: None,
+            background_size: BackgroundSize::Auto,
+            background_position: ObjectPosition {
+                x: ObjectPositionValue::Percent(0.0),
+                y: ObjectPositionValue::Percent(0.0),
+            },
+            background_repeat: (true, true),
             opacity: 1.0,
             object_fit: ObjectFit::Fill,
             object_position: ObjectPosition::CENTER,

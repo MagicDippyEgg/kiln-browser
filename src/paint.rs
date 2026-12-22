@@ -1,7 +1,7 @@
 use crate::image::{DecodedImage, ImageMap};
 use crate::layout::{ControlKind, LayoutBox, Rect};
 use crate::model::{
-    BorderStyle, ComputedStyle, CornerRadius, Display, FontFamily, FontStyle, Frame, GradientStop,
+    BackgroundLength, BackgroundSize, BorderStyle, ComputedStyle, CornerRadius, Display, FontFamily, FontStyle, Frame, GradientStop,
     LinearGradient, ObjectFit, ObjectPosition, ObjectPositionValue, Overflow, RadiusValue,
     TextDecoration,
 };
@@ -965,6 +965,11 @@ fn paint_box_uncomposited(
             fill_rounded_gradient(frame, visible, r, radii, gradient);
         }
     }
+    if node.style.background_image.is_some() {
+        if let Some(Some(image)) = images.get(&crate::image::background_key(node.node)) {
+            paint_background_image(frame, image, r, &node.style, visible, radii);
+        }
+    }
     if let Some(control) = &node.control {
         let disabled = match control {
             ControlKind::TextInput { disabled }
@@ -1353,6 +1358,109 @@ fn paint_image(
                     source,
                     image.rgba[source_index + 3],
                 );
+            }
+        }
+    }
+}
+
+/// Resolve a background tile's size within the positioning area.
+fn background_tile_size(image: &DecodedImage, area: Rect, size: BackgroundSize) -> (f32, f32) {
+    let (iw, ih) = (image.css_width(), image.css_height());
+    let ratio = if ih > 0.0 { iw / ih } else { 1.0 };
+    let resolve = |len: BackgroundLength, extent: f32| match len {
+        BackgroundLength::Auto => None,
+        BackgroundLength::Px(v) => Some(v.max(0.0)),
+        BackgroundLength::Percent(p) => Some((extent * p).max(0.0)),
+    };
+    match size {
+        BackgroundSize::Auto => (iw, ih),
+        BackgroundSize::Cover | BackgroundSize::Contain => {
+            let sx = area.width / iw.max(1.0);
+            let sy = area.height / ih.max(1.0);
+            let s = if size == BackgroundSize::Cover { sx.max(sy) } else { sx.min(sy) };
+            (iw * s, ih * s)
+        }
+        BackgroundSize::Explicit(w, h) => match (resolve(w, area.width), resolve(h, area.height)) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, w / ratio.max(f32::EPSILON)),
+            (None, Some(h)) => (h * ratio, h),
+            (None, None) => (iw, ih),
+        },
+    }
+}
+
+/// Paint a CSS background image: positioned in the padding box, tiled per
+/// `background-repeat`, clipped to the border box (and its rounded corners).
+fn paint_background_image(
+    frame: &mut Frame,
+    image: &DecodedImage,
+    border_box: Rect,
+    style: &ComputedStyle,
+    clip: Clip,
+    radii: CornerRadii,
+) {
+    if image.width == 0 || image.height == 0 || image.rgba.len() < (image.width * image.height * 4) as usize {
+        return;
+    }
+    let bw = style.border_width;
+    let area = Rect {
+        x: border_box.x + bw[3].max(0.0),
+        y: border_box.y + bw[0].max(0.0),
+        width: (border_box.width - bw[1].max(0.0) - bw[3].max(0.0)).max(0.0),
+        height: (border_box.height - bw[0].max(0.0) - bw[2].max(0.0)).max(0.0),
+    };
+    let (tw, th) = background_tile_size(image, area, style.background_size);
+    if !(tw.is_finite() && th.is_finite()) || tw < 0.5 || th < 0.5 {
+        return;
+    }
+    let ox = area.x
+        + match style.background_position.x {
+            ObjectPositionValue::Percent(p) => (area.width - tw) * p,
+            ObjectPositionValue::LengthPx(v) => v,
+        };
+    let oy = area.y
+        + match style.background_position.y {
+            ObjectPositionValue::Percent(p) => (area.height - th) * p,
+            ObjectPositionValue::LengthPx(v) => v,
+        };
+    let paint = rect_clip(border_box).intersect(clip).intersect(Clip::frame(frame));
+    if !paint.valid() {
+        return;
+    }
+    let (repeat_x, repeat_y) = style.background_repeat;
+    let radii = normalize_corner_radii(border_box, radii);
+    let rounded = radii.iter().any(|corner| corner[0] > 0.0 && corner[1] > 0.0);
+    let (iw, ih) = (image.width as usize, image.height as usize);
+    for y in paint.top..paint.bottom {
+        let mut v = y as f32 + 0.5 - oy;
+        if repeat_y {
+            v = v.rem_euclid(th);
+        } else if !(0.0..th).contains(&v) {
+            continue;
+        }
+        let sy = ((v / th * ih as f32) as usize).min(ih - 1);
+        let row = y as usize * frame.width;
+        for x in paint.left..paint.right {
+            let mut u = x as f32 + 0.5 - ox;
+            if repeat_x {
+                u = u.rem_euclid(tw);
+            } else if !(0.0..tw).contains(&u) {
+                continue;
+            }
+            if rounded && !point_in_rounded_rect(x as f32 + 0.5, y as f32 + 0.5, border_box, radii) {
+                continue;
+            }
+            let sx = ((u / tw * iw as f32) as usize).min(iw - 1);
+            let i = (sy * iw + sx) * 4;
+            let alpha = image.rgba[i + 3];
+            if alpha == 0 {
+                continue;
+            }
+            let source = ((image.rgba[i] as u32) << 16)
+                | ((image.rgba[i + 1] as u32) << 8)
+                | image.rgba[i + 2] as u32;
+            if let Some(px) = frame.pixels.get_mut(row + x as usize) {
+                *px = blend(*px, source, alpha);
             }
         }
     }
@@ -1992,6 +2100,7 @@ mod tests {
     #[test]
     fn image_alpha_blends_into_rgb_frame() {
         let image = Arc::new(DecodedImage {
+            density: 1.0,
             width: 1,
             height: 1,
             rgba: vec![255, 0, 0, 128],
@@ -2028,6 +2137,7 @@ mod tests {
     fn object_fit_contain_preserves_ratio_and_shows_element_background() {
         let rgba = [255, 0, 0, 255].repeat(8);
         let image = Arc::new(DecodedImage {
+            density: 1.0,
             width: 4,
             height: 2,
             rgba,
@@ -2077,6 +2187,7 @@ mod tests {
             }
         }
         let image = Arc::new(DecodedImage {
+            density: 1.0,
             width: 4,
             height: 2,
             rgba,
@@ -2124,6 +2235,7 @@ mod tests {
             }
         }
         let image = Arc::new(DecodedImage {
+            density: 1.0,
             width: 4,
             height: 2,
             rgba,
@@ -2175,6 +2287,7 @@ mod tests {
     #[test]
     fn object_fit_none_and_scale_down_do_not_enlarge_small_images() {
         let image = Arc::new(DecodedImage {
+            density: 1.0,
             width: 1,
             height: 1,
             rgba: vec![255, 0, 0, 255],
@@ -2303,6 +2416,7 @@ mod tests {
     #[test]
     fn none_border_does_not_inset_image_content() {
         let image = Arc::new(DecodedImage {
+            density: 1.0,
             width: 1,
             height: 1,
             rgba: vec![255, 0, 0, 255],
@@ -2605,6 +2719,7 @@ mod tests {
     #[test]
     fn border_radius_clips_replaced_image_pixels_to_the_content_curve() {
         let image = Arc::new(DecodedImage {
+            density: 1.0,
             width: 1,
             height: 1,
             rgba: vec![255, 0, 0, 255],
@@ -2642,6 +2757,7 @@ mod tests {
     #[test]
     fn percentage_elliptical_radius_clips_replaced_image_pixels() {
         let image = Arc::new(DecodedImage {
+            density: 1.0,
             width: 1,
             height: 1,
             rgba: vec![255, 0, 0, 255],
@@ -2680,6 +2796,7 @@ mod tests {
     #[test]
     fn image_sampling_respects_clip_and_scroll_offset() {
         let image = Arc::new(DecodedImage {
+            density: 1.0,
             width: 3,
             height: 1,
             rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255],

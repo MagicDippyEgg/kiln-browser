@@ -7,7 +7,8 @@
 // locally rather than causing a failure.
 
 use crate::model::{
-    AlignContent, AlignItems, BorderStyle, BoxSizing, ComputedStyle, CornerRadius, Display,
+    AlignContent, AlignItems, BackgroundLength, BackgroundSize, BorderStyle, BoxSizing,
+    ComputedStyle, CornerRadius, Display,
     Document, FlexDirection, FlexWrap, FontFamily, FontStyle, GradientStop, GridAutoFlow,
     GridPlacement, GridTrackBreadth, InsetValue, JustifyContent, LineHeight, LinearGradient,
     Clear, Float, NodeId, NodeKind, ObjectFit, ObjectPosition, ObjectPositionValue, Overflow,
@@ -257,6 +258,17 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
         });
         style.propagated_text_decoration = style.text_decoration.union(inherited_decoration);
         out[id] = style;
+    }
+    // CSS Overflow 3 §3.3: overflow on the root element (or, when that is
+    // visible, on body) applies to the viewport, not to the element's box.
+    // Kiln's viewport always scrolls, so neither element clips its content.
+    for tag in ["html", "body"] {
+        if let Some(&id) = doc.elements_by_tag(tag).first() {
+            if let Some(style) = out.get_mut(id) {
+                style.overflow_x = Overflow::Visible;
+                style.overflow_y = Overflow::Visible;
+            }
+        }
     }
     out
 }
@@ -871,9 +883,12 @@ fn is_valid_declaration(name: &str, value: &str) -> bool {
                     "initial" | "inherit" | "unset"
                 )
         }
+        "background-size" | "background-position" | "background-repeat" | "background-attachment"
+        | "background-origin" | "background-clip" => true,
         "background" => {
             is_css_color_value(value)
                 || parse_linear_gradient(value, 0x000000).is_some()
+                || parse_background_shorthand(value).is_some()
                 || matches!(
                     value.trim().to_ascii_lowercase().as_str(),
                     "none" | "initial" | "inherit" | "unset"
@@ -881,6 +896,7 @@ fn is_valid_declaration(name: &str, value: &str) -> bool {
         }
         "background-image" => {
             parse_linear_gradient(value, 0x000000).is_some()
+                || first_background_layer_image(value).is_some()
                 || matches!(
                     value.trim().to_ascii_lowercase().as_str(),
                     "none" | "initial" | "inherit" | "unset"
@@ -1181,11 +1197,36 @@ fn apply_winners(
         }
     }
     if let Some(x) = get(w, "background-image") {
-        style.background_gradient = match x.trim().to_ascii_lowercase().as_str() {
-            "none" | "initial" | "unset" => None,
-            "inherit" => parent.and_then(|parent| parent.background_gradient.clone()),
-            _ => parse_linear_gradient(x, style.color),
-        };
+        match x.trim().to_ascii_lowercase().as_str() {
+            "none" | "initial" | "unset" => {
+                style.background_gradient = None;
+                style.background_image = None;
+            }
+            "inherit" => {
+                style.background_gradient = parent.and_then(|parent| parent.background_gradient.clone());
+                style.background_image = parent.and_then(|parent| parent.background_image.clone());
+            }
+            _ => {
+                let layer = first_background_layer(x);
+                style.background_gradient = parse_linear_gradient(&layer, style.color);
+                style.background_image = first_background_layer_image(x);
+            }
+        }
+    }
+    if let Some(x) = get(w, "background-size") {
+        if let Some(v) = parse_background_size(&first_background_layer(x), style.font_size) {
+            style.background_size = v;
+        }
+    }
+    if let Some(x) = get(w, "background-position") {
+        if let Some(v) = parse_background_position(&first_background_layer(x), style.font_size) {
+            style.background_position = v;
+        }
+    }
+    if let Some(x) = get(w, "background-repeat") {
+        if let Some(v) = parse_background_repeat(&first_background_layer(x)) {
+            style.background_repeat = v;
+        }
     }
     if let Some(x) = get(w, "font-size") {
         if let Some(v) = parse_font_size(x, parent) {
@@ -2090,6 +2131,33 @@ fn parse_declarations(s: &str) -> Vec<Declaration> {
                             important,
                         },
                     ])
+                } else if let Some(parts) = parse_background_shorthand(v)
+                    .filter(|parts| parts.image.is_some() || parts.position.is_some() || parts.repeat.is_some())
+                {
+                    let mut out = vec![
+                        Declaration {
+                            name: "background-color".into(),
+                            value: parts.color.unwrap_or_else(|| "transparent".into()),
+                            important,
+                        },
+                        Declaration {
+                            name: "background-image".into(),
+                            value: parts.image.unwrap_or_else(|| "none".into()),
+                            important,
+                        },
+                    ];
+                    for (name, value, default) in [
+                        ("background-position", parts.position, "0% 0%"),
+                        ("background-size", parts.size, "auto"),
+                        ("background-repeat", parts.repeat, "repeat"),
+                    ] {
+                        out.push(Declaration {
+                            name: name.into(),
+                            value: value.unwrap_or_else(|| default.into()),
+                            important,
+                        });
+                    }
+                    Some(out)
                 } else if is_css_color_value(v) {
                     Some(vec![
                         Declaration {
@@ -4291,6 +4359,251 @@ fn parse_object_fit(s: &str) -> Option<ObjectFit> {
     }
 }
 
+/// The first comma-separated layer of a multi-layer background value.
+fn first_background_layer(value: &str) -> String {
+    split_top(value, ',').into_iter().next().unwrap_or_default().trim().to_string()
+}
+
+/// Extract the URL from a `url(...)` token, unquoting it.
+pub(crate) fn css_url_token(token: &str) -> Option<String> {
+    let token = token.trim();
+    let lower = token.get(..4)?.to_ascii_lowercase();
+    if lower != "url(" || !token.ends_with(')') {
+        return None;
+    }
+    let inner = token[4..token.len() - 1].trim();
+    let unquoted = inner
+        .strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .or_else(|| inner.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
+        .unwrap_or(inner);
+    (!unquoted.is_empty()).then(|| unquoted.to_string())
+}
+
+/// The URL of the first `url()` image among the layers (layers are painted
+/// top first, and Kiln paints one image layer).
+fn first_background_layer_image(value: &str) -> Option<String> {
+    split_top(value, ',').into_iter().find_map(|layer| {
+        split_ws_top(&layer).into_iter().find_map(css_url_token)
+    })
+}
+
+#[derive(Default)]
+struct BackgroundParts {
+    color: Option<String>,
+    image: Option<String>,
+    position: Option<String>,
+    size: Option<String>,
+    repeat: Option<String>,
+}
+
+/// Split the `background` shorthand into longhand values. The color comes
+/// from the final layer; image, position, size and repeat from the first
+/// layer that has an image (or the first layer).
+fn parse_background_shorthand(value: &str) -> Option<BackgroundParts> {
+    let layers = split_top(value, ',');
+    let mut parts = BackgroundParts::default();
+    let last = layers.len().checked_sub(1)?;
+    let mut chosen = false;
+    for (index, layer) in layers.iter().enumerate() {
+        let mut layer_parts = BackgroundParts::default();
+        let mut position = Vec::new();
+        let mut size = Vec::new();
+        let mut after_slash = false;
+        // Space out the position/size slash, but only outside url() and quotes.
+        let mut normalized = String::with_capacity(layer.len() + 4);
+        let (mut depth, mut quote) = (0usize, None::<char>);
+        for c in layer.chars() {
+            match (quote, c) {
+                (Some(q), _) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '(') => depth += 1,
+                (None, ')') => depth = depth.saturating_sub(1),
+                (None, '/') if depth == 0 => {
+                    normalized.push_str(" / ");
+                    continue;
+                }
+                _ => {}
+            }
+            normalized.push(c);
+        }
+        for token in split_ws_top(&normalized) {
+            let lower = token.to_ascii_lowercase();
+            if token == "/" {
+                after_slash = true;
+                continue;
+            }
+            if css_url_token(token).is_some()
+                || lower.starts_with("linear-gradient(")
+                || lower.starts_with("repeating-linear-gradient(")
+                || lower.starts_with("radial-gradient(")
+                || lower.starts_with("repeating-radial-gradient(")
+                || lower.starts_with("conic-gradient(")
+                || lower.starts_with("image-set(")
+                || lower.starts_with("-webkit-image-set(")
+                || lower == "none"
+            {
+                layer_parts.image = Some(token.to_string());
+            } else if matches!(lower.as_str(), "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round") {
+                let previous = layer_parts.repeat.take().map(|p| p + " ").unwrap_or_default();
+                layer_parts.repeat = Some(previous + &lower);
+            } else if matches!(lower.as_str(), "scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box" | "text") {
+                // attachment / origin / clip: accepted and ignored.
+            } else if after_slash {
+                size.push(token.to_string());
+            } else if matches!(lower.as_str(), "left" | "right" | "top" | "bottom" | "center")
+                || parse_length(token, 16.0, 16.0).is_some()
+                || lower.ends_with('%')
+                || lower == "0"
+            {
+                position.push(token.to_string());
+            } else if index == last && is_css_color_value(token) {
+                layer_parts.color = Some(token.to_string());
+            } else {
+                return None;
+            }
+        }
+        if !position.is_empty() {
+            layer_parts.position = Some(position.join(" "));
+        }
+        if !size.is_empty() {
+            layer_parts.size = Some(size.join(" "));
+        }
+        if index == last {
+            parts.color = layer_parts.color.take();
+        }
+        let has_url = layer_parts.image.as_deref().is_some_and(|i| css_url_token(i).is_some());
+        if !chosen && (has_url || index == last) {
+            chosen = true;
+            parts.image = layer_parts.image;
+            parts.position = layer_parts.position;
+            parts.size = layer_parts.size;
+            parts.repeat = layer_parts.repeat;
+        }
+    }
+    Some(parts)
+}
+
+fn parse_background_length(token: &str, em: f32) -> Option<BackgroundLength> {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower == "auto" {
+        return Some(BackgroundLength::Auto);
+    }
+    if let Some(p) = lower.strip_suffix('%') {
+        return p.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| BackgroundLength::Percent(v / 100.0));
+    }
+    parse_length(&lower, em, 16.0).filter(|v| v.is_finite()).map(BackgroundLength::Px)
+}
+
+fn parse_background_size(value: &str, em: f32) -> Option<BackgroundSize> {
+    let lower = value.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "cover" => return Some(BackgroundSize::Cover),
+        "contain" => return Some(BackgroundSize::Contain),
+        "auto" | "auto auto" | "initial" | "unset" => return Some(BackgroundSize::Auto),
+        _ => {}
+    }
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    match tokens.as_slice() {
+        [w] => Some(BackgroundSize::Explicit(parse_background_length(w, em)?, BackgroundLength::Auto)),
+        [w, h] => Some(BackgroundSize::Explicit(parse_background_length(w, em)?, parse_background_length(h, em)?)),
+        _ => None,
+    }
+}
+
+/// `background-position`: 1–4 values. Edge offsets (`right 10px`) are
+/// approximated relative to the named edge.
+fn parse_background_position(value: &str, em: f32) -> Option<ObjectPosition> {
+    let lower = value.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "initial" | "unset") {
+        return Some(ObjectPosition { x: ObjectPositionValue::Percent(0.0), y: ObjectPositionValue::Percent(0.0) });
+    }
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    if tokens.len() <= 2 {
+        return parse_object_position(&lower, em, 16.0);
+    }
+    // Four-value form: <edge> <offset> <edge> <offset>; three values are rare.
+    let mut x = ObjectPositionValue::Percent(0.5);
+    let mut y = ObjectPositionValue::Percent(0.5);
+    let mut i = 0;
+    while i < tokens.len() {
+        let edge = tokens[i];
+        let offset = tokens.get(i + 1).and_then(|t| parse_object_position_value(t, em, 16.0));
+        let consumed = if offset.is_some() { 2 } else { 1 };
+        let value = |from_end: bool| match (offset, from_end) {
+            (Some(ObjectPositionValue::Percent(p)), true) => ObjectPositionValue::Percent(1.0 - p),
+            (Some(ObjectPositionValue::LengthPx(px)), true) => ObjectPositionValue::LengthPx(-px),
+            (Some(v), false) => v,
+            (None, true) => ObjectPositionValue::Percent(1.0),
+            (None, false) => ObjectPositionValue::Percent(0.0),
+        };
+        match edge {
+            "left" => x = value(false),
+            "right" => x = value(true),
+            "top" => y = value(false),
+            "bottom" => y = value(true),
+            "center" => {}
+            _ => return None,
+        }
+        i += consumed;
+    }
+    Some(ObjectPosition { x, y })
+}
+
+fn parse_background_repeat(value: &str) -> Option<(bool, bool)> {
+    let lower = value.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let one = |t: &str| match t {
+        "repeat" | "space" | "round" => Some(true),
+        "no-repeat" => Some(false),
+        _ => None,
+    };
+    match tokens.as_slice() {
+        ["repeat-x"] => Some((true, false)),
+        ["repeat-y"] => Some((false, true)),
+        ["initial"] | ["unset"] => Some((true, true)),
+        [t] => one(t).map(|r| (r, r)),
+        [a, b] => Some((one(a)?, one(b)?)),
+        _ => None,
+    }
+}
+
+/// Rewrite every relative `url(...)` in a stylesheet to an absolute URL, so
+/// the sheet can be inlined into the document without changing its meaning.
+pub(crate) fn absolutize_css_urls(css: &str, base: &url::Url) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    loop {
+        let Some(start) = rest.find("url(").or_else(|| rest.find("URL(")) else {
+            out.push_str(rest);
+            break;
+        };
+        let Some(end_rel) = rest[start..].find(')') else {
+            out.push_str(rest);
+            break;
+        };
+        let end = start + end_rel + 1;
+        out.push_str(&rest[..start]);
+        let token = &rest[start..end];
+        match css_url_token(token) {
+            Some(target) if !target.starts_with("data:") && !target.starts_with('#') => {
+                match base.join(&target) {
+                    Ok(absolute) => {
+                        out.push_str("url(\"");
+                        out.push_str(&absolute.as_str().replace('"', "%22"));
+                        out.push_str("\")");
+                    }
+                    Err(_) => out.push_str(token),
+                }
+            }
+            _ => out.push_str(token),
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
 fn parse_object_position(s: &str, em: f32, rem: f32) -> Option<ObjectPosition> {
     let values = s.split_whitespace().collect::<Vec<_>>();
     if !(1..=2).contains(&values.len()) {
@@ -5070,7 +5383,7 @@ pub(crate) fn set_viewport_size(width: f32, height: f32) {
     }
 }
 
-fn viewport_size() -> (f32, f32) {
+pub(crate) fn viewport_size() -> (f32, f32) {
     VIEWPORT_SIZE.lock().map(|size| *size).unwrap_or((1280.0, 733.0))
 }
 
@@ -5922,7 +6235,13 @@ mod tests {
         assert_eq!(styles[id("color-reset")].background, Some(0x008000));
         assert!((gradient("important").angle - std::f32::consts::PI * 1.5).abs() < 1e-5);
         assert_eq!(gradient("invalid").angle, 0.0);
-        assert_eq!(gradient("invalid-shorthand").angle, 0.0);
+        // `background: url(...) red` is a valid shorthand: it sets the image
+        // layer (replacing the gradient) and the color.
+        assert!(styles[id("invalid-shorthand")].background_gradient.is_none());
+        assert_eq!(
+            styles[id("invalid-shorthand")].background_image.as_deref(),
+            Some("unavailable.png")
+        );
     }
 
     #[test]
@@ -8294,6 +8613,27 @@ mod grid_tests {
         assert_eq!(s.grid_column.end, None);
         assert_eq!(s.grid_auto_flow, GridAutoFlow::Row);
         assert_eq!(s.grid_auto_rows, GridTrackBreadth::Auto);
+    }
+
+    #[test]
+    fn background_shorthand_keeps_urls_with_slashes_and_reads_size() {
+        let parts = parse_background_shorthand(
+            "#eee url(\"https://a.example/i/x.png\") no-repeat center / 20px auto",
+        )
+        .unwrap();
+        assert_eq!(parts.color.as_deref(), Some("#eee"));
+        assert_eq!(
+            parts.image.as_deref().and_then(css_url_token).as_deref(),
+            Some("https://a.example/i/x.png")
+        );
+        assert_eq!(parts.position.as_deref(), Some("center"));
+        assert_eq!(parts.size.as_deref(), Some("20px auto"));
+        assert_eq!(parts.repeat.as_deref(), Some("no-repeat"));
+        let base = url::Url::parse("https://a.example/css/site.css").unwrap();
+        assert_eq!(
+            absolutize_css_urls("a{background:url(../img/b.png)}", &base),
+            "a{background:url(\"https://a.example/img/b.png\")}"
+        );
     }
 
     #[test]

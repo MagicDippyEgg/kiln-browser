@@ -14,16 +14,39 @@ use crate::model::NodeId;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
+    /// Device pixels per CSS pixel. 1 for raster formats; SVGs are rasterized
+    /// at a higher density so they stay sharp when scaled up.
+    pub density: f32,
     /// Straight-alpha RGBA8 pixels in row-major order.
     pub rgba: Vec<u8>,
 }
 
 /// Each `<img>` node is present, with `None` for an unavailable or rejected resource.
+impl DecodedImage {
+    /// Intrinsic width in CSS pixels.
+    pub fn css_width(&self) -> f32 {
+        self.width as f32 / self.density.max(f32::EPSILON)
+    }
+
+    /// Intrinsic height in CSS pixels.
+    pub fn css_height(&self) -> f32 {
+        self.height as f32 / self.density.max(f32::EPSILON)
+    }
+}
+
 pub type ImageMap = HashMap<NodeId, Option<Arc<DecodedImage>>>;
+
+/// Background images share the page's `ImageMap`, keyed by the element's id
+/// with this high bit set so they never collide with `<img>` entries.
+pub const BACKGROUND_KEY_BIT: usize = 1 << (usize::BITS - 2);
+
+pub fn background_key(id: NodeId) -> NodeId {
+    id | BACKGROUND_KEY_BIT
+}
 
 /// Decode one static image after applying independent format, dimension, pixel, and output-size caps.
 pub fn decode_static(
@@ -39,6 +62,13 @@ pub fn decode_static(
     }
     if remaining_page_bytes == 0 {
         return Err("page image memory budget exhausted".into());
+    }
+    if crate::svg::looks_like_svg(bytes, content_type) {
+        let image = crate::svg::rasterize_dense(bytes, 3.0)?;
+        if image.rgba.len() > remaining_page_bytes {
+            return Err("page image memory budget exhausted".into());
+        }
+        return Ok(image);
     }
 
     let probe = ImageReader::new(Cursor::new(bytes))
@@ -119,6 +149,7 @@ pub fn decode_static(
         return Err("decoder returned inconsistent image dimensions".into());
     }
     Ok(DecodedImage {
+        density: 1.0,
         width,
         height,
         rgba: rgba.into_raw(),
