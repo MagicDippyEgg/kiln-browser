@@ -229,6 +229,16 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
                 );
             }
         }
+        if let Some(needle) = debug_style_needle() {
+            if doc.attr(id, "class").is_some_and(|c| c.contains(needle.as_str())) {
+                let mut names: Vec<_> = winners.iter().filter(|(n, _)| !n.starts_with("--")).collect();
+                names.sort_by(|a, b| a.0.cmp(b.0));
+                eprintln!("[style] <{}> class={:?}", doc.tag_name(id).unwrap_or("?"), doc.attr(id, "class"));
+                for (name, w) in names {
+                    eprintln!("[style]   {name}: {} (important={}, spec={:?}, order={})", w.value, w.important, w.specificity, w.order);
+                }
+            }
+        }
         let local_custom = winners
             .iter()
             .filter(|(name, _)| name.starts_with("--"))
@@ -246,9 +256,10 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
                 continue;
             }
             let value = if contains_var_function(&winner.value) {
-                let Some(properties) = custom.as_deref() else {
-                    continue;
-                };
+                // With no custom properties in scope, var() fallbacks
+                // still apply.
+                let empty = std::collections::HashMap::<String, std::sync::Arc<str>>::new();
+                let properties = custom.as_deref().unwrap_or(&empty);
                 let mut budget = MAX_VAR_RESOLUTION_WORK;
                 let Some(value) =
                     resolve_var_value(&winner.value, properties, &mut Vec::new(), &mut budget)
@@ -1293,8 +1304,8 @@ fn consider(
         return;
     }
     let replace = map.get(&key).map_or(true, |w| {
-        (important, inline_style, specificity, order)
-            >= (w.important, w.inline_style, w.specificity, w.order)
+        (important, inline_style, order >= ua_rule_count(), specificity, order)
+            >= (w.important, w.inline_style, w.order >= ua_rule_count(), w.specificity, w.order)
     });
     if replace {
         map.insert(
@@ -1311,6 +1322,15 @@ fn consider(
 }
 
 fn is_valid_declaration(name: &str, value: &str) -> bool {
+    // CSS-wide keywords are valid for every property. Inherited properties
+    // already start from the parent's value; the rest keep their initial
+    // value, so `unset`/`initial` (and usually `inherit`) need no parsing.
+    if matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+    ) {
+        return true;
+    }
     let finite_nonnegative_length = |value: &str| {
         parse_length(value, 16.0, 16.0).is_some_and(|length| length.is_finite() && length >= 0.0)
     };
@@ -1794,7 +1814,9 @@ fn apply_winners(
         }
     }
     if let Some(x) = get(w, "color") {
-        if !x.trim().eq_ignore_ascii_case("currentcolor") {
+        if x.trim().eq_ignore_ascii_case("initial") {
+            style.color = 0;
+        } else if !x.trim().eq_ignore_ascii_case("currentcolor") {
             if let Some(v) = parse_color(x) {
                 style.color = v;
             }
@@ -2248,6 +2270,23 @@ fn apply_box_value(x: &str, dst: &mut [f32; 4], base: f32) {
     } else if a.len() == 4 {
         dst.copy_from_slice(&a);
     }
+}
+
+/// `KILN_DEBUG_STYLE=<class substring>` prints the cascade winners of
+/// matching elements to stderr.
+fn debug_style_needle() -> Option<&'static String> {
+    static NEEDLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NEEDLE
+        .get_or_init(|| std::env::var("KILN_DEBUG_STYLE").ok().filter(|v| !v.is_empty()))
+        .as_ref()
+}
+
+/// Number of UA rules: cascade orders below this belong to the UA origin,
+/// which loses to author styles (and presentational hints) regardless of
+/// specificity.
+fn ua_rule_count() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| ua_rules().len())
 }
 
 fn ua_rules() -> Vec<Rule> {
@@ -10012,6 +10051,21 @@ mod grid_tests {
         assert_eq!(styles[id("light")].color, 0x800080);
         let host = doc.elements_by_tag("x-a")[0];
         assert_eq!(styles[host].display, Display::Block);
+    }
+
+    #[test]
+    fn author_rules_beat_ua_rules_regardless_of_specificity() {
+        let doc = crate::html::parse(
+            r#"<style>:where(ul){padding-left:0}:where(.nav){display:flex}</style><ul><li>x</li></ul><div class="nav"></div><table bgcolor="red"></table><style>:where(table){background-color:blue}</style>"#,
+        );
+        let styles = compute_styles(&doc);
+        let ul = doc.elements_by_tag("ul")[0];
+        assert_eq!(styles[ul].padding[3], 0.0);
+        let nav = doc.elements_by_tag("div")[0];
+        assert_eq!(styles[nav].display, Display::Flex);
+        // Presentational hints lose to any author rule.
+        let table = doc.elements_by_tag("table")[0];
+        assert_eq!(styles[table].background, Some(0x0000ff));
     }
 
     #[test]
