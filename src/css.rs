@@ -709,6 +709,27 @@ fn collect_stylesheets(
     if doc.tag_name(id) == Some("template") {
         return;
     }
+    // Kiln runs only a small part of page scripts, so the styles a page
+    // provides for script-less browsers (inside <noscript>) suit it better
+    // than the script-dependent defaults. Only <style> blocks are used; the
+    // rest of the <noscript> content stays unrendered.
+    if matches!(&node.kind, NodeKind::Element { tag } if tag.eq_ignore_ascii_case("noscript")) {
+        let raw = doc.text_content(id);
+        for css in noscript_style_blocks(&raw) {
+            for (selector, declarations) in parse_stylesheet(&css, viewport_width) {
+                for sel in parse_selector_list(&selector) {
+                    rules.push(Rule {
+                        selector: sel,
+                        declarations: declarations.clone(),
+                        order: *order,
+                        scope: Some(0),
+                    });
+                    *order += 1;
+                }
+            }
+        }
+        return;
+    }
     let is_style =
         matches!(&node.kind, NodeKind::Element { tag } if tag.eq_ignore_ascii_case("style"));
     let media_matches = doc.attr(id, "media").map_or(true, |query| {
@@ -850,6 +871,24 @@ fn inline_opacity_is_entrance_animation(
         && style.visibility == Visibility::Visible
         && style.display != Display::None
         && !doc.rendered_text(id).trim().is_empty()
+}
+
+/// The contents of each `<style>` element in raw `<noscript>` markup.
+fn noscript_style_blocks(raw: &str) -> Vec<String> {
+    let lower = raw.to_ascii_lowercase();
+    let mut blocks = Vec::new();
+    let mut from = 0;
+    while let Some(start) = lower[from..].find("<style") {
+        let open = from + start;
+        let Some(open_end) = lower[open..].find('>').map(|i| open + i + 1) else { break };
+        let Some(close) = lower[open_end..].find("</style").map(|i| open_end + i) else { break };
+        blocks.push(raw[open_end..close].to_string());
+        from = close + 7;
+        if blocks.len() >= 16 {
+            break;
+        }
+    }
+    blocks
 }
 
 /// The shadow tree an element belongs to (0 for the document tree).
@@ -9395,6 +9434,18 @@ mod grid_tests {
         assert_eq!(styles[id("light")].color, 0x800080);
         let host = doc.elements_by_tag("x-a")[0];
         assert_eq!(styles[host].display, Display::Block);
+    }
+
+    #[test]
+    fn noscript_style_blocks_apply_but_noscript_content_does_not_render() {
+        let doc = crate::html::parse(
+            r#"<noscript><style>.ph{visibility:hidden}</style><p>enable js</p></noscript><img class="ph" alt="x">"#,
+        );
+        let styles = compute_styles(&doc);
+        let img = doc.elements_by_tag("img")[0];
+        assert_eq!(styles[img].visibility, Visibility::Hidden);
+        let noscript = doc.elements_by_tag("noscript")[0];
+        assert_eq!(styles[noscript].display, Display::None);
     }
 
     #[test]
