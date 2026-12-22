@@ -230,7 +230,17 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
             }
         }
         if let Some(needle) = debug_style_needle() {
-            if doc.attr(id, "class").is_some_and(|c| c.contains(needle.as_str())) {
+            let parent_id = doc.nodes[id].parent.and_then(|p| doc.attr(p, "id")).unwrap_or("");
+            let parent_tag = doc.nodes[id].parent.and_then(|p| doc.tag_name(p)).unwrap_or("");
+            let label = format!(
+                "{} {}#{}>{}.{}",
+                parent_tag,
+                parent_id,
+                doc.attr(id, "id").unwrap_or(""),
+                doc.tag_name(id).unwrap_or(""),
+                doc.attr(id, "class").unwrap_or("")
+            );
+            if label.contains(needle.as_str()) {
                 let mut names: Vec<_> = winners.iter().filter(|(n, _)| !n.starts_with("--")).collect();
                 names.sort_by(|a, b| a.0.cmp(b.0));
                 eprintln!("[style] <{}> class={:?}", doc.tag_name(id).unwrap_or("?"), doc.attr(id, "class"));
@@ -2272,8 +2282,8 @@ fn apply_box_value(x: &str, dst: &mut [f32; 4], base: f32) {
     }
 }
 
-/// `KILN_DEBUG_STYLE=<class substring>` prints the cascade winners of
-/// matching elements to stderr.
+/// `KILN_DEBUG_STYLE=<substring>` prints the cascade winners of elements
+/// whose label `parent-tag parent-id#id>tag.classes` contains it.
 fn debug_style_needle() -> Option<&'static String> {
     static NEEDLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     NEEDLE
@@ -2717,21 +2727,51 @@ fn split_media_and(query: &str) -> Vec<&str> {
     parts
 }
 
+/// Kiln has no real viewport height in style computation; media queries
+/// assume a typical desktop window.
+const ASSUMED_VIEWPORT_HEIGHT: f32 = 800.0;
+
 fn media_condition_matches(condition: &str, viewport_width: f32) -> bool {
+    let condition = condition.trim();
+    if let Some(rest) = condition.strip_prefix("not ") {
+        return !media_condition_matches(rest, viewport_width);
+    }
+    // `(a) or (b)` at the top level.
+    let alternatives = split_media_keyword(condition, "or");
+    if alternatives.len() > 1 {
+        return alternatives.iter().any(|alt| media_condition_matches(alt, viewport_width));
+    }
     let Some(inner) = condition
-        .trim()
         .strip_prefix('(')
         .and_then(|x| x.strip_suffix(')'))
     else {
         return false;
     };
     let inner = inner.trim();
+    // Nested condition: `((a) and (b))`, `(not (a))`.
+    if inner.starts_with('(') || inner.starts_with("not ") {
+        return split_media_and(inner)
+            .iter()
+            .all(|part| media_condition_matches(part, viewport_width));
+    }
+    if let Some(result) = media_keyword_feature(inner, viewport_width) {
+        return result;
+    }
     if inner.contains('<') || inner.contains('>') || inner.contains('=') {
         return media_range_matches(inner, viewport_width);
     }
     let Some((feature, value)) = inner.split_once(':') else {
         return false;
     };
+    let feature = feature.trim();
+    if matches!(feature, "min-height" | "max-height" | "height") {
+        let Some(value) = parse_media_length(value) else { return false };
+        return match feature {
+            "min-height" => ASSUMED_VIEWPORT_HEIGHT >= value,
+            "max-height" => ASSUMED_VIEWPORT_HEIGHT <= value,
+            _ => (ASSUMED_VIEWPORT_HEIGHT - value).abs() < 0.001,
+        };
+    }
     let Some(value) = parse_media_length(value) else {
         return false;
     };
@@ -2741,6 +2781,88 @@ fn media_condition_matches(condition: &str, viewport_width: f32) -> bool {
         "width" => (viewport_width - value).abs() < 0.001,
         _ => false,
     }
+}
+
+/// Splits a media condition on a top-level keyword (` or `).
+fn split_media_keyword<'a>(condition: &'a str, keyword: &str) -> Vec<&'a str> {
+    let bytes = condition.as_bytes();
+    let needle = format!(" {keyword} ");
+    let mut parts = Vec::new();
+    let (mut depth, mut start, mut index) = (0usize, 0usize, 0usize);
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && condition[index..].starts_with(&needle) {
+            parts.push(condition[start..index].trim());
+            index += needle.len();
+            start = index;
+            continue;
+        }
+        index += 1;
+    }
+    parts.push(condition[start..].trim());
+    parts
+}
+
+/// Non-width media features, answered for a desktop screen with a mouse,
+/// light colour scheme, standard motion and contrast, at 1x density.
+fn media_keyword_feature(inner: &str, viewport_width: f32) -> Option<bool> {
+    let (feature, value) = match inner.split_once(':') {
+        Some((f, v)) => (f.trim(), Some(v.trim())),
+        None => (inner.trim(), None),
+    };
+    let ratio = |text: &str| -> Option<f32> {
+        let (w, h) = text.split_once('/').unwrap_or((text, "1"));
+        let (w, h) = (w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?);
+        (h > 0.0).then_some(w / h)
+    };
+    let dppx = |text: &str| -> Option<f32> {
+        let text = text.trim();
+        if let Some(n) = text.strip_suffix("dppx").or_else(|| text.strip_suffix('x')) {
+            n.trim().parse().ok()
+        } else if let Some(n) = text.strip_suffix("dpi") {
+            n.trim().parse::<f32>().ok().map(|v| v / 96.0)
+        } else if let Some(n) = text.strip_suffix("dpcm") {
+            n.trim().parse::<f32>().ok().map(|v| v * 2.54 / 96.0)
+        } else {
+            text.parse().ok()
+        }
+    };
+    let aspect = viewport_width / ASSUMED_VIEWPORT_HEIGHT;
+    Some(match (feature, value) {
+        ("hover" | "any-hover", None) => true,
+        ("hover" | "any-hover", Some(v)) => v == "hover",
+        ("pointer" | "any-pointer", None) => true,
+        ("pointer" | "any-pointer", Some(v)) => v == "fine",
+        ("color", _) | ("color-gamut", Some("srgb")) => true,
+        ("monochrome" | "grid", None) => false,
+        ("monochrome", Some(v)) => v == "0",
+        ("prefers-color-scheme", Some(v)) => v == "light",
+        ("prefers-reduced-motion" | "prefers-reduced-transparency" | "prefers-reduced-data", Some(v)) => {
+            v == "no-preference"
+        }
+        ("prefers-contrast", Some(v)) => v == "no-preference",
+        ("forced-colors", Some(v)) | ("inverted-colors", Some(v)) => v == "none",
+        ("display-mode", Some(v)) => v == "browser",
+        ("scripting", Some(v)) => v == "enabled",
+        ("update", Some(v)) => v == "fast",
+        ("overflow-block" | "overflow-inline", Some(v)) => v == "scroll",
+        ("orientation", Some(v)) => {
+            (v == "landscape") == (viewport_width >= ASSUMED_VIEWPORT_HEIGHT)
+        }
+        ("min-aspect-ratio", Some(v)) => aspect >= ratio(v)?,
+        ("max-aspect-ratio", Some(v)) => aspect <= ratio(v)?,
+        ("aspect-ratio", Some(v)) => (aspect - ratio(v)?).abs() < 0.01,
+        ("-webkit-min-device-pixel-ratio" | "min--moz-device-pixel-ratio", Some(v)) => 1.0 >= v.parse::<f32>().ok()?,
+        ("-webkit-max-device-pixel-ratio" | "max--moz-device-pixel-ratio", Some(v)) => 1.0 <= v.parse::<f32>().ok()?,
+        ("min-resolution", Some(v)) => 1.0 >= dppx(v)?,
+        ("max-resolution", Some(v)) => 1.0 <= dppx(v)?,
+        ("resolution", Some(v)) => (dppx(v)? - 1.0).abs() < 0.01,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -10264,6 +10386,36 @@ mod grid_tests {
         assert_eq!(styles[id("light")].color, 0x800080);
         let host = doc.elements_by_tag("x-a")[0];
         assert_eq!(styles[host].display, Display::Block);
+    }
+
+    #[test]
+    fn common_media_features_are_answered_for_a_desktop_screen() {
+        let yes = [
+            "screen and (min-width: 1024px) and (hover: hover)",
+            "(pointer: fine)",
+            "(prefers-color-scheme: light)",
+            "(prefers-reduced-motion: no-preference)",
+            "(orientation: landscape)",
+            "(min-resolution: 1dppx)",
+            "(hover: none) or (min-width: 100px)",
+            "not (prefers-color-scheme: dark)",
+            "((min-width: 100px) and (color))",
+            "(min-height: 400px)",
+        ];
+        for query in yes {
+            assert!(media_query_list_matches(query, 1280.0), "{query}");
+        }
+        let no = [
+            "(hover: none)",
+            "(prefers-color-scheme: dark)",
+            "(prefers-reduced-motion: reduce)",
+            "(-webkit-min-device-pixel-ratio: 2)",
+            "(forced-colors: active)",
+            "(orientation: portrait)",
+        ];
+        for query in no {
+            assert!(!media_query_list_matches(query, 1280.0), "{query}");
+        }
     }
 
     #[test]
