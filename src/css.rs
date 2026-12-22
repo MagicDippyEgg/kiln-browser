@@ -5823,6 +5823,24 @@ fn parse_background_repeat(value: &str) -> Option<(bool, bool)> {
 
 /// Rewrite every relative `url(...)` in a stylesheet to an absolute URL, so
 /// the sheet can be inlined into the document without changing its meaning.
+/// The index of the `)` closing a `url(` whose contents start `inner`,
+/// skipping a quoted argument (data: SVGs often contain parentheses).
+fn url_token_end(inner: &str) -> Option<usize> {
+    let bytes = inner.as_bytes();
+    let mut index = 0;
+    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+        index += 1;
+    }
+    if let Some(&quote) = bytes.get(index).filter(|b| **b == b'"' || **b == b'\'') {
+        index += 1;
+        while index < bytes.len() && bytes[index] != quote {
+            index += if bytes[index] == b'\\' { 2 } else { 1 };
+        }
+        index += 1;
+    }
+    inner.get(index.min(inner.len())..)?.find(')').map(|end| index + end)
+}
+
 pub(crate) fn absolutize_css_urls(css: &str, base: &url::Url) -> String {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
@@ -5831,11 +5849,11 @@ pub(crate) fn absolutize_css_urls(css: &str, base: &url::Url) -> String {
             out.push_str(rest);
             break;
         };
-        let Some(end_rel) = rest[start..].find(')') else {
+        let Some(end_rel) = url_token_end(&rest[start + 4..]) else {
             out.push_str(rest);
             break;
         };
-        let end = start + end_rel + 1;
+        let end = start + 4 + end_rel + 1;
         out.push_str(&rest[..start]);
         let token = &rest[start..end];
         match css_url_token(token) {
@@ -10416,6 +10434,16 @@ mod grid_tests {
         for query in no {
             assert!(!media_query_list_matches(query, 1280.0), "{query}");
         }
+    }
+
+    #[test]
+    fn absolutize_keeps_quoted_urls_with_parentheses_intact() {
+        let base = url::Url::parse("https://a.test/css/site.css").unwrap();
+        let css = ".a{content:url('data:image/svg+xml,<g transform=\"translate(1 2)\"/>')}.b{background:url( \"i(1).png\" )}.c{background:url(x.png)}";
+        let out = absolutize_css_urls(css, &base);
+        assert!(out.contains("url('data:image/svg+xml,<g transform=\"translate(1 2)\"/>')}.b"), "{out}");
+        assert!(out.contains("url(\"https://a.test/css/i(1).png\")}.c"), "{out}");
+        assert!(out.contains("url(\"https://a.test/css/x.png\")"), "{out}");
     }
 
     #[test]
