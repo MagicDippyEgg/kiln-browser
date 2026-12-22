@@ -320,37 +320,37 @@ fn compute_custom_properties(
         return parent.cloned();
     }
 
-    let mut raw = parent
-        .map(|properties| {
-            properties
-                .iter()
-                .map(|(name, value)| (name.clone(), value.to_string()))
-                .collect::<std::collections::HashMap<_, _>>()
-        })
-        .unwrap_or_default();
+    // `raw` is a layered view: this element's own values (None = removed)
+    // over the parent's computed map, which is never copied.
+    let mut overrides: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
     let mut local_values = std::collections::HashMap::new();
     let mut reset = std::collections::HashSet::new();
     for (name, winner) in local {
         match winner.value.trim().to_ascii_lowercase().as_str() {
             "initial" => {
-                raw.remove(name);
+                overrides.insert(name.clone(), None);
                 reset.insert(name.clone());
             }
             "inherit" | "unset" => {}
             _ if winner.value.len() <= MAX_CUSTOM_PROPERTY_VALUE_BYTES => {
-                raw.insert(name.clone(), winner.value.clone());
+                overrides.insert(name.clone(), Some(winner.value.clone()));
                 local_values.insert(name.clone(), winner.value.clone());
             }
             _ => {
-                raw.remove(name);
+                overrides.insert(name.clone(), None);
             }
         }
     }
 
     let cycles = find_custom_property_cycles(&local_values);
     for name in &cycles {
-        raw.remove(name);
+        overrides.insert(name.clone(), None);
     }
+    let raw = LayeredVars {
+        overrides: &overrides,
+        parent: parent.map(|p| &**p),
+    };
     let mut computed = parent
         .map(|properties| (**properties).clone())
         .unwrap_or_default();
@@ -600,9 +600,35 @@ fn contains_var_function(value: &str) -> bool {
     has_valid_var_functions(value) == Some(true)
 }
 
-fn resolve_var_value<V: AsRef<str>>(
+/// Something custom properties can be looked up in.
+trait VarLookup {
+    fn lookup(&self, name: &str) -> Option<&str>;
+}
+
+impl<V: AsRef<str>> VarLookup for std::collections::HashMap<String, V> {
+    fn lookup(&self, name: &str) -> Option<&str> {
+        self.get(name).map(AsRef::as_ref)
+    }
+}
+
+/// An element's own custom property values layered over its parent's.
+struct LayeredVars<'a> {
+    overrides: &'a std::collections::HashMap<String, Option<String>>,
+    parent: Option<&'a std::collections::HashMap<String, std::sync::Arc<str>>>,
+}
+
+impl VarLookup for LayeredVars<'_> {
+    fn lookup(&self, name: &str) -> Option<&str> {
+        match self.overrides.get(name) {
+            Some(value) => value.as_deref(),
+            None => self.parent.and_then(|p| p.get(name)).map(|v| &**v),
+        }
+    }
+}
+
+fn resolve_var_value<L: VarLookup + ?Sized>(
     value: &str,
-    variables: &std::collections::HashMap<String, V>,
+    variables: &L,
     stack: &mut Vec<String>,
     budget: &mut usize,
 ) -> Option<String> {
@@ -641,12 +667,12 @@ fn resolve_var_value<V: AsRef<str>>(
             index += 1;
         } else if starts_var_function(value, index) {
             let (end, name, fallback) = parse_var_call(value, index)?;
-            let replacement = if let Some(variable) = variables.get(name) {
+            let replacement = if let Some(variable) = variables.lookup(name) {
                 if stack.iter().any(|entry| entry == name) {
                     None
                 } else {
                     stack.push(name.to_string());
-                    let resolved = resolve_var_value(variable.as_ref(), variables, stack, budget);
+                    let resolved = resolve_var_value(variable, variables, stack, budget);
                     stack.pop();
                     resolved
                 }
