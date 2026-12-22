@@ -1731,6 +1731,16 @@ fn resolve_css_imports(css: &str, sheet_url: &Url, https_only: bool, depth: usiz
     let mut fetched = 0;
     loop {
         let trimmed = rest.trim_start();
+        // Comments may precede (and separate) @import rules.
+        if let Some(after) = trimmed.strip_prefix("/*") {
+            match after.find("*/") {
+                Some(end) => {
+                    rest = &after[end + 2..];
+                    continue;
+                }
+                None => break,
+            }
+        }
         let lower: String = trimmed.chars().take(8).collect::<String>().to_ascii_lowercase();
         if lower.starts_with("@charset") {
             match trimmed.find(';') {
