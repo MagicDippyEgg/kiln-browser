@@ -393,6 +393,8 @@ pub enum GridTrackBreadth {
     Percent(f32),
     Fraction(f32),
     Auto,
+    MinContent,
+    MaxContent,
     MinMax(Box<GridTrackBreadth>, Box<GridTrackBreadth>),
 }
 
@@ -778,7 +780,8 @@ pub struct ComputedStyle {
     pub flex_grow: f32,
     pub flex_shrink: f32,
     /// `None` represents the supported `auto` value.
-    pub flex_basis: Option<f32>,
+    /// `None` is `auto` (use width / content size).
+    pub flex_basis: Option<Width>,
     pub row_gap: f32,
     pub column_gap: f32,
     pub justify_content: JustifyContent,

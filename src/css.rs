@@ -1490,11 +1490,7 @@ fn is_valid_declaration(name: &str, value: &str) -> bool {
         "flex-direction" => parse_flex_direction(value).is_some(),
         "flex-wrap" => parse_flex_wrap(value).is_some(),
         "flex-grow" | "flex-shrink" => parse_nonnegative_number(value).is_some(),
-        "flex-basis" => {
-            value.trim().eq_ignore_ascii_case("auto")
-                || parse_flex_length(value, 16.0, 16.0)
-                    .is_some_and(|length| length.is_finite() && length >= 0.0)
-        }
+        "flex-basis" => parse_flex_basis(value, 16.0).is_some(),
         "justify-content" => parse_justify_content(value).is_some(),
         "align-items" | "justify-items" => parse_align_items(value).is_some(),
         "align-content" => parse_align_content(value).is_some(),
@@ -1681,6 +1677,27 @@ fn apply_explicit_inherit(
         "vertical-align" => vertical_align,
         "aspect-ratio" => aspect_ratio,
     }
+    // Shorthands set to `inherit` copy all of their longhands.
+    if inherits("gap") || inherits("grid-gap") {
+        style.row_gap = parent.row_gap;
+        style.column_gap = parent.column_gap;
+    }
+    if inherits("flex") {
+        style.flex_grow = parent.flex_grow;
+        style.flex_shrink = parent.flex_shrink;
+        style.flex_basis = parent.flex_basis;
+    }
+    if inherits("overflow") {
+        style.overflow_x = parent.overflow_x;
+        style.overflow_y = parent.overflow_y;
+    }
+    if inherits("margin") {
+        style.margin = parent.margin;
+        style.margin_auto = parent.margin_auto;
+    }
+    if inherits("padding") {
+        style.padding = parent.padding;
+    }
     for (side, name) in ["margin-top", "margin-right", "margin-bottom", "margin-left"].iter().enumerate() {
         if inherits(name) {
             style.margin[side] = parent.margin[side];
@@ -1839,7 +1856,9 @@ fn apply_winners(
         }
     }
     if let Some(x) = get(w, "flex-basis") {
-        style.flex_basis = parse_flex_length(x, style.font_size, 16.0).map(|v| v.max(0.0));
+        if let Some(basis) = parse_flex_basis(x, style.font_size) {
+            style.flex_basis = basis;
+        }
     }
     if let Some(x) = get(w, "justify-content") {
         if let Some(v) = parse_justify_content(x) {
@@ -2889,8 +2908,10 @@ fn split_media_and(query: &str) -> Vec<&str> {
         if depth == 0
             && index > 0
             && bytes[index..].starts_with(b"and")
-            && bytes[index - 1].is_ascii_whitespace()
-            && bytes.get(index + 3).is_some_and(u8::is_ascii_whitespace)
+            && (bytes[index - 1].is_ascii_whitespace() || bytes[index - 1] == b')')
+            && bytes
+                .get(index + 3)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
         {
             parts.push(query[start..index].trim());
             index += 3;
@@ -3744,8 +3765,8 @@ fn parse_flex_shorthand(value: &str) -> Option<(String, String, String)> {
             if basis.replace("auto".to_string()).is_some() {
                 return None;
             }
-        } else if let Some(length) = parse_flex_length(token, 16.0, 16.0) {
-            if length < 0.0 || basis.replace(token.to_string()).is_some() {
+        } else if parse_flex_basis(token, 16.0).is_some() {
+            if basis.replace(token.to_string()).is_some() {
                 return None;
             }
         } else {
@@ -6334,7 +6355,12 @@ fn parse_grid_track_list(value: &str, em: f32) -> Option<Vec<GridTrackBreadth>> 
 
 fn parse_grid_track(value: &str, em: f32) -> Option<GridTrackBreadth> {
     let x = value.trim().to_ascii_lowercase();
-    if x == "auto" || x == "min-content" || x == "max-content" || x.starts_with("fit-content(") {
+    match x.as_str() {
+        "min-content" => return Some(GridTrackBreadth::MinContent),
+        "max-content" => return Some(GridTrackBreadth::MaxContent),
+        _ => {}
+    }
+    if x == "auto" || x.starts_with("fit-content(") {
         return Some(GridTrackBreadth::Auto);
     }
     if let Some(inner) = x.strip_prefix("minmax(").and_then(|x| x.strip_suffix(')')) {
@@ -7542,6 +7568,21 @@ fn parse_overflow_shorthand(value: &str) -> Option<(String, String)> {
     Some((x, y))
 }
 
+/// `flex-basis`: `Some(None)` for `auto`/content keywords, `Some(Some(w))`
+/// for a length, percentage or calc().
+fn parse_flex_basis(s: &str, em: f32) -> Option<Option<Width>> {
+    let x = s.trim().to_ascii_lowercase();
+    if matches!(x.as_str(), "auto" | "content" | "max-content" | "min-content" | "fit-content") {
+        return Some(None);
+    }
+    match parse_width(&x, em)? {
+        Width::Auto => Some(None),
+        Width::Px(v) if !v.is_finite() || v < 0.0 => None,
+        Width::Percent(f) if !f.is_finite() || f < 0.0 => None,
+        width => Some(Some(width)),
+    }
+}
+
 fn parse_flex_length(s: &str, em: f32, rem: f32) -> Option<f32> {
     if s.trim().ends_with('%') {
         None
@@ -8088,7 +8129,7 @@ mod tests {
         assert_eq!(styles[order].color, 0x0000ff);
         assert_eq!(styles[flex].flex_grow, 0.0);
         assert_eq!(styles[flex].flex_shrink, 0.0);
-        assert_eq!(styles[flex].flex_basis, Some(40.0));
+        assert_eq!(styles[flex].flex_basis, Some(Width::Px(40.0)));
     }
 
     #[test]
@@ -8355,7 +8396,7 @@ mod tests {
         assert_eq!(style.padding, [4.0; 4]);
         assert_eq!(style.margin[3], 12.0);
         assert_eq!(style.border_width, [3.0; 4]);
-        assert_eq!(style.flex_basis, Some(20.0));
+        assert_eq!(style.flex_basis, Some(Width::Px(20.0)));
         assert_eq!(style.line_height, LineHeight::Length(20.0));
         assert_eq!(parse_line_height("-1", 16.0), None);
         assert_eq!(parse_line_height("-1px", 16.0), None);
@@ -10343,7 +10384,7 @@ mod flex_tests {
         assert_eq!(s.flex_direction, FlexDirection::ColumnReverse);
         assert_eq!(s.flex_grow, 2.0);
         assert_eq!(s.flex_shrink, 0.0);
-        assert_eq!(s.flex_basis, Some(48.0));
+        assert_eq!(s.flex_basis, Some(Width::Px(48.0)));
         assert_eq!(s.row_gap, 4.0);
         assert_eq!(s.column_gap, 32.0);
         assert_eq!(s.justify_content, JustifyContent::SpaceAround);
@@ -10402,7 +10443,7 @@ mod flex_tests {
         let s = compute_styles(&d)[el].clone();
         assert_eq!(s.flex_grow, 2.0);
         assert_eq!(s.flex_shrink, 0.0);
-        assert_eq!(s.flex_basis, Some(30.0));
+        assert_eq!(s.flex_basis, Some(Width::Px(30.0)));
         assert_eq!(s.row_gap, 0.0);
         assert_eq!(s.column_gap, 0.0);
 
@@ -10414,7 +10455,7 @@ mod flex_tests {
         let styles = compute_styles(&d);
         assert_eq!(styles[item].flex_grow, 1.0);
         assert_eq!(styles[item].flex_shrink, 1.0);
-        assert_eq!(styles[item].flex_basis, Some(0.0));
+        assert_eq!(styles[item].flex_basis, Some(Width::Px(0.0)));
     }
 
     #[test]
@@ -10599,6 +10640,8 @@ mod grid_tests {
     fn common_media_features_are_answered_for_a_desktop_screen() {
         let yes = [
             "screen and (min-width: 1024px) and (hover: hover)",
+            "(min-width:1000px)and (min-height:700px)",
+            "screen and(min-width:1000px)",
             "(pointer: fine)",
             "(prefers-color-scheme: light)",
             "(prefers-reduced-motion: no-preference)",
@@ -10638,7 +10681,7 @@ mod grid_tests {
     #[test]
     fn explicit_inherit_copies_non_inherited_properties() {
         let doc = crate::html::parse(
-            r#"<style>ul{display:flex;justify-content:space-between;padding:5px;width:300px}div{display:inherit;justify-content:inherit;padding-left:inherit;width:inherit}</style><ul><div><div>x</div></div></ul>"#,
+            r#"<style>ul{display:flex;justify-content:space-between;padding:5px;width:300px;gap:12px}div{display:inherit;justify-content:inherit;padding-left:inherit;width:inherit;gap:inherit}</style><ul><div><div>x</div></div></ul>"#,
         );
         let styles = compute_styles(&doc);
         let divs = doc.elements_by_tag("div");
@@ -10647,6 +10690,7 @@ mod grid_tests {
             assert_eq!(styles[div].justify_content, styles[doc.elements_by_tag("ul")[0]].justify_content);
             assert_eq!(styles[div].padding[3], 5.0);
             assert_eq!(styles[div].width, crate::model::Width::Px(300.0));
+            assert_eq!(styles[div].column_gap, 12.0);
         }
     }
 
@@ -10825,7 +10869,7 @@ mod custom_property_tests {
         let style = &compute_styles(&document)[target];
         assert_eq!(style.flex_grow, 2.0);
         assert_eq!(style.flex_shrink, 0.0);
-        assert_eq!(style.flex_basis, Some(10.0));
+        assert_eq!(style.flex_basis, Some(Width::Px(10.0)));
         assert_eq!(style.border_radius[0].horizontal, RadiusValue::Length(8.0));
         assert_eq!(style.color, 0x0000ff);
         assert_eq!(style.background, Some(0x010203));

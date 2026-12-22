@@ -134,6 +134,8 @@ pub fn parse(input: &str) -> Document {
             // The document already owns its single html/head/body skeleton.
             // Ignore a source html start tag instead of dropping the implied
             // head and making following content a direct child of html.
+            // Its attributes (lang, class, data-*) still apply to it.
+            merge_missing_attrs(&mut doc, html, attrs);
             pos = end;
             continue;
         }
@@ -146,6 +148,7 @@ pub fn parse(input: &str) -> Document {
         if tag == "body" {
             stack.truncate(1);
             stack.push(body);
+            merge_missing_attrs(&mut doc, body, attrs);
             pos = end;
             continue;
         }
@@ -542,6 +545,17 @@ fn append_text(doc: &mut Document, parent: NodeId, text: &str) {
     doc.append(parent, id);
 }
 
+/// A source `<html>`/`<body>` start tag adds its attributes to the implied
+/// element unless that element already has an attribute of the same name.
+fn merge_missing_attrs(doc: &mut Document, id: NodeId, attrs: Vec<(String, String)>) {
+    let node = &mut doc.nodes[id];
+    for (name, value) in attrs {
+        if !node.attrs.iter().any(|(existing, _)| existing == &name) {
+            node.attrs.push((name, value));
+        }
+    }
+}
+
 fn parse_attributes(input: &str, mut p: usize) -> (Vec<(String, String)>, usize, bool) {
     let bytes = input.as_bytes();
     let mut attrs = Vec::new();
@@ -887,6 +901,17 @@ mod tests {
         assert_eq!(d.nodes[options[2]].parent, Some(group));
         assert_eq!(d.nodes[options[3]].parent, Some(group));
         assert_eq!(d.text_content(select), "OneTwoThreeFour");
+    }
+
+    #[test]
+    fn html_and_body_start_tags_keep_their_attributes() {
+        let d = parse(r#"<!DOCTYPE html><html lang="en" class="js"><head><title>t</title></head><body class="rustdoc mod" data-x="1"><p>hi</p></body></html>"#);
+        let html = d.elements_by_tag("html")[0];
+        let body = d.elements_by_tag("body")[0];
+        assert_eq!(d.attr(html, "lang"), Some("en"));
+        assert_eq!(d.attr(html, "class"), Some("js"));
+        assert_eq!(d.attr(body, "class"), Some("rustdoc mod"));
+        assert_eq!(d.attr(body, "data-x"), Some("1"));
     }
 
     #[test]

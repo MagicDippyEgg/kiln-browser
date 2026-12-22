@@ -4325,8 +4325,17 @@ mod tests {
                     content_type: "text/plain",
                     body: Vec::new(),
                 },
+                // The async script resolves against the rewritten base; it may
+                // be prefetched alongside defer.js or fetched when it runs.
+                ByteRoute {
+                    path: "/late/async.js".into(),
+                    status: 404,
+                    location: None,
+                    content_type: "text/plain",
+                    body: Vec::new(),
+                },
             ],
-            6,
+            7,
         );
         let font = paint::load_default_font().unwrap();
         let page = load_page(&format!("{base}/start"), 800.0, &font).unwrap();

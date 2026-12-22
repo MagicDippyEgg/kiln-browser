@@ -864,6 +864,7 @@ fn paint_box(
     font: &FontBook,
     images: &ImageMap,
     clip: Clip,
+    context: bool,
 ) {
     if node.style.display == Display::None || !clip.valid() {
         return;
@@ -874,7 +875,7 @@ fn paint_box(
         1.0
     };
     if opacity >= 1.0 {
-        paint_box_uncomposited(node, frame, scroll_y, font, images, clip);
+        paint_box_uncomposited(node, frame, scroll_y, font, images, clip, context);
         return;
     }
     if opacity <= 0.0 {
@@ -888,7 +889,7 @@ fn paint_box(
         height: frame.height,
         pixels: frame.pixels.clone(),
     };
-    paint_box_uncomposited(node, &mut offscreen, scroll_y, font, images, clip);
+    paint_box_uncomposited(node, &mut offscreen, scroll_y, font, images, clip, context);
     let alpha = (opacity * 255.0).round() as u8;
     for (destination, rendered) in frame.pixels.iter_mut().zip(offscreen.pixels.iter()) {
         if *destination != *rendered {
@@ -904,6 +905,7 @@ fn paint_box_uncomposited(
     font: &FontBook,
     images: &ImageMap,
     clip: Clip,
+    context: bool,
 ) {
     if node.style.display == Display::None || node.style.clipped_away {
         return;
@@ -920,41 +922,12 @@ fn paint_box_uncomposited(
     let radii = resolve_corner_radii(r, node.style.border_radius);
     let own = rect_clip(r);
     let visible = clip.intersect(own);
-    let child_clip = Clip {
-        left: if node.style.overflow_x == Overflow::Clip {
-            visible.left
-        } else {
-            clip.left
-        },
-        top: if node.style.overflow_y == Overflow::Clip {
-            visible.top
-        } else {
-            clip.top
-        },
-        right: if node.style.overflow_x == Overflow::Clip {
-            visible.right
-        } else {
-            clip.right
-        },
-        bottom: if node.style.overflow_y == Overflow::Clip {
-            visible.bottom
-        } else {
-            clip.bottom
-        },
-    };
+    let child_clip = clip_for_children(node, visible, clip);
     if !child_clip.valid() {
         return;
     }
-    if node.style.visibility != crate::model::Visibility::Visible {
-        for child in &node.children {
-            paint_box(child, frame, scroll_y, font, images, child_clip);
-        }
-        return;
-    }
-    if !visible.valid() {
-        for child in &node.children {
-            paint_box(child, frame, scroll_y, font, images, child_clip);
-        }
+    if node.style.visibility != crate::model::Visibility::Visible || !visible.valid() {
+        paint_children(node, frame, scroll_y, font, images, child_clip, context);
         return;
     }
     if node.style.mask_image.is_some() {
@@ -1165,7 +1138,7 @@ fn paint_box_uncomposited(
                 );
             }
         }
-        paint_children(node, frame, scroll_y, font, images, visible);
+        paint_children(node, frame, scroll_y, font, images, visible, context);
         return;
     }
     paint_border_with_radius(
@@ -1227,7 +1200,21 @@ fn paint_box_uncomposited(
         } else {
             16.0
         };
-        let ty = r.y + positive(node.style.border_width[0]) + positive(node.style.padding[0]);
+        let top = positive(node.style.border_width[0]) + positive(node.style.padding[0]);
+        let bottom = positive(node.style.border_width[2]) + positive(node.style.padding[2]);
+        // Half-leading: the glyphs' content area (about 1.2em) is centred in
+        // the line box, so tight line-heights pull text up rather than
+        // pushing it into the next line. Normal line-height is unchanged.
+        let content_height = (r.height - top - bottom).max(0.0);
+        let half_leading = if content_height > 0.0 {
+            ((content_height - size * 1.2) / 2.0).clamp(-size, size * 4.0)
+        } else {
+            0.0
+        };
+        let ty = r.y + top + half_leading;
+        // Glyphs may overflow their line box (CSS never clips them to it);
+        // only ancestor clips apply.
+        let text_clip = clip.intersect(Clip::frame(frame));
         draw_text_styled_clipped(
             frame,
             text,
@@ -1237,7 +1224,7 @@ fn paint_box_uncomposited(
             node.style.color,
             font,
             node.style.font_family,
-            visible,
+            text_clip,
             node.style.font_weight >= 600,
             node.style.font_style != FontStyle::Normal,
             node.style.letter_spacing,
@@ -1276,13 +1263,99 @@ fn paint_box_uncomposited(
             );
         }
     }
-    paint_children(node, frame, scroll_y, font, images, child_clip);
+    paint_children(node, frame, scroll_y, font, images, child_clip, context);
 }
 
-/// Paints children in stacking order: negative z-index, then in-flow
-/// content, then positioned boxes (auto/0), then positive z-index. z-index
-/// applies to positioned boxes and to flex/grid items. Sorting is stable, so
-/// tree order breaks ties. (A simplified model of CSS stacking contexts.)
+/// The clip for a box's children: its own padding box on axes where it
+/// clips overflow, otherwise the inherited clip.
+fn clip_for_children(node: &LayoutBox, visible: Clip, clip: Clip) -> Clip {
+    let clip_x = node.style.overflow_x == Overflow::Clip;
+    let clip_y = node.style.overflow_y == Overflow::Clip;
+    Clip {
+        left: if clip_x { visible.left } else { clip.left },
+        top: if clip_y { visible.top } else { clip.top },
+        right: if clip_x { visible.right } else { clip.right },
+        bottom: if clip_y { visible.bottom } else { clip.bottom },
+    }
+}
+
+fn is_positioned(node: &LayoutBox) -> bool {
+    node.style.position != crate::model::Position::Static
+}
+
+fn is_item_container(node: &LayoutBox) -> bool {
+    matches!(node.style.display, Display::Flex | Display::Grid | Display::InlineGrid)
+}
+
+/// The z-index of a box that creates a stacking context: positioned boxes
+/// and flex/grid items with a z-index, and translucent boxes.
+fn stacking_z(node: &LayoutBox, parent: &LayoutBox) -> Option<i32> {
+    match node.style.z_index {
+        Some(z) if is_positioned(node) || is_item_container(parent) => Some(z),
+        _ if node.style.opacity.is_finite() && node.style.opacity < 1.0 => Some(0),
+        _ if node.style.position == crate::model::Position::Fixed => Some(0),
+        _ => None,
+    }
+}
+
+/// Boxes painted in a stacking context's layer lists rather than in normal
+/// flow: stacking contexts and positioned boxes.
+fn is_layered(node: &LayoutBox, parent: &LayoutBox) -> bool {
+    is_positioned(node) || stacking_z(node, parent).is_some()
+}
+
+/// The document node, `<html>` and `<body>` (the parser always creates them
+/// first) act as stacking contexts, so their backgrounds stay beneath
+/// negative z-index descendants, as the canvas background would.
+fn is_document_level(node: &LayoutBox) -> bool {
+    node.node <= 3
+}
+
+struct Layer<'a> {
+    z: i32,
+    context: bool,
+    node: &'a LayoutBox,
+    clip: Clip,
+}
+
+/// Gathers the layered descendants a stacking context paints itself,
+/// looking through normal-flow boxes and positioned `z-index: auto` boxes
+/// (whose positioned descendants belong to the enclosing context too).
+fn collect_layers<'a>(node: &'a LayoutBox, clip: Clip, scroll_y: f32, out: &mut Vec<Layer<'a>>) {
+    for child in &node.children {
+        if child.style.display == Display::None {
+            continue;
+        }
+        let z = stacking_z(child, node);
+        if is_layered(child, node) {
+            out.push(Layer {
+                z: z.unwrap_or(0),
+                context: z.is_some() || is_document_level(child),
+                node: child,
+                clip,
+            });
+        }
+        if z.is_none() && !is_document_level(child) {
+            let r = Rect {
+                x: finite(child.rect.x),
+                y: finite(child.rect.y) - finite(scroll_y),
+                width: positive(child.rect.width),
+                height: positive(child.rect.height),
+            };
+            let visible = clip.intersect(rect_clip(r));
+            let child_clip = clip_for_children(child, visible, clip);
+            if child_clip.valid() {
+                collect_layers(child, child_clip, scroll_y, out);
+            }
+        }
+    }
+}
+
+/// Paints a box's children. Normal-flow children paint in tree order;
+/// positioned and z-indexed descendants are hoisted to the nearest stacking
+/// context, which paints them after (or, for negative z-index, before) its
+/// normal flow: negative z, normal flow, positioned/z 0 in tree order,
+/// positive z.
 fn paint_children(
     node: &LayoutBox,
     frame: &mut Frame,
@@ -1290,29 +1363,26 @@ fn paint_children(
     font: &FontBook,
     images: &ImageMap,
     clip: Clip,
+    context: bool,
 ) {
-    let item_container = matches!(
-        node.style.display,
-        Display::Flex | Display::Grid | Display::InlineGrid
-    );
-    let layer = |child: &LayoutBox| -> (i32, u8) {
-        let positioned = child.style.position != crate::model::Position::Static;
-        match child.style.z_index {
-            Some(z) if positioned || item_container => (z, 1),
-            _ if positioned => (0, 1),
-            _ => (0, 0),
+    // `context`: the root, or a box hoisted with its own z-index or
+    // opacity. Positioned z-auto boxes are not; their layered descendants
+    // were collected by the enclosing context.
+    let mut layers = Vec::new();
+    if context {
+        collect_layers(node, clip, scroll_y, &mut layers);
+        layers.sort_by_key(|layer| layer.z);
+        for layer in layers.iter().filter(|layer| layer.z < 0) {
+            paint_box(layer.node, frame, scroll_y, font, images, layer.clip, layer.context);
         }
-    };
-    if node.children.iter().all(|child| layer(child) == (0, 0)) {
-        for child in &node.children {
-            paint_box(child, frame, scroll_y, font, images, clip);
-        }
-        return;
     }
-    let mut order: Vec<&LayoutBox> = node.children.iter().collect();
-    order.sort_by_key(|child| layer(child));
-    for child in order {
-        paint_box(child, frame, scroll_y, font, images, clip);
+    for child in &node.children {
+        if !is_layered(child, node) {
+            paint_box(child, frame, scroll_y, font, images, clip, is_document_level(child));
+        }
+    }
+    for layer in layers.iter().filter(|layer| layer.z >= 0) {
+        paint_box(layer.node, frame, scroll_y, font, images, layer.clip, layer.context);
     }
 }
 
@@ -1331,7 +1401,7 @@ pub fn paint_with_images(
     if frame.width == 0 || frame.height == 0 {
         return;
     }
-    paint_box(root, frame, scroll_y, font, images, Clip::frame(frame));
+    paint_box(root, frame, scroll_y, font, images, Clip::frame(frame), true);
 }
 
 fn paint_image(
@@ -1808,6 +1878,37 @@ mod tests {
             link: None,
             children,
         }
+    }
+
+    fn render_html(html: &str, width: usize, height: usize) -> Frame {
+        let doc = crate::html::parse(html);
+        let styles = crate::css::compute_styles(&doc);
+        let font = load_default_font().unwrap();
+        let tree = crate::layout::layout_document(&doc, &styles, width as f32, &font);
+        let mut frame = Frame::new(width, height, 0x00ff_ffff);
+        paint(&tree, &mut frame, 0.0, &font);
+        frame
+    }
+
+    #[test]
+    fn nested_z_index_is_hoisted_to_the_stacking_context() {
+        // The red box (z-index 2) is nested inside a static block, but still
+        // paints above its uncle (z-index 1), which follows it in the tree.
+        let frame = render_html(
+            r#"<body style="margin:0;background:#fff;position:relative"><section style="position:relative;height:40px">
+            <div><div style="position:relative;z-index:2;width:40px;height:40px;background:#f00"></div></div>
+            <div style="position:absolute;top:0;left:0;width:40px;height:40px;z-index:1;background:#00f"></div>
+            </section>
+            <div style="position:relative;height:40px"><div style="position:absolute;z-index:-1;top:0;left:0;width:20px;height:20px;background:#0f0"></div><p style="margin:0 0 0 30px;height:40px;background:#000"></p></div>
+            </body>"#,
+            60,
+            90,
+        );
+        assert_eq!(frame.pixels[10 * 60 + 10], 0x00ff_0000);
+        // Negative z-index paints below normal-flow content but above the
+        // body background.
+        assert_eq!(frame.pixels[45 * 60 + 10], 0x0000_ff00);
+        assert_eq!(frame.pixels[45 * 60 + 40], 0x0000_0000);
     }
 
     #[test]

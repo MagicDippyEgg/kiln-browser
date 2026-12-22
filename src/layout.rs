@@ -113,6 +113,11 @@ struct GridTrackPlan {
     base: f32,
     flex: f32,
     stretch: bool,
+    /// The size a squeezed stretch track may not shrink below.
+    floor: f32,
+    /// A growth limit the track grows toward with leftover space
+    /// (`minmax(…, <length|percentage|max-content>)`).
+    limit: Option<f32>,
 }
 
 const MAX_GEOMETRY: f32 = 10_000_000.0;
@@ -125,6 +130,12 @@ fn safe_geometry(value: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Adjoining vertical margins collapse: the largest positive plus the most
+/// negative.
+fn collapse_margins(a: f32, b: f32) -> f32 {
+    a.max(b).max(0.0) + a.min(b).min(0.0)
 }
 
 fn safe_coordinate(value: f32) -> f32 {
@@ -212,26 +223,34 @@ fn apply_positions(
             let right = resolve_inset(node.style.inset[1], block.width);
             let top = resolve_inset(node.style.inset[0], block.height);
             let bottom = resolve_inset(node.style.inset[2], block.height);
-            let target_x = left
-                .map(|inset| block.x + inset + node.style.margin[3].max(0.0))
-                .or_else(|| {
-                    right.map(|inset| {
-                        block.x + block.width
-                            - inset
-                            - node.style.margin[1].max(0.0)
-                            - node.rect.width
-                    })
-                });
-            let target_y = top
-                .map(|inset| block.y + inset + node.style.margin[0].max(0.0))
-                .or_else(|| {
-                    bottom.map(|inset| {
-                        block.y + block.height
-                            - inset
-                            - node.style.margin[2].max(0.0)
-                            - node.rect.height
-                    })
-                });
+            // Margins may be negative (the `left: 50%; margin-left: -w/2`
+            // centering idiom); `auto` margins center between both insets.
+            let margin = |side: usize| {
+                let value = node.style.margin[side];
+                if value.is_finite() { value } else { 0.0 }
+            };
+            let target_x = match (left, right) {
+                (Some(l), Some(r))
+                    if node.style.margin_auto[3] && node.style.margin_auto[1] && node.style.width != Width::Auto =>
+                {
+                    let space = block.width - l - r - node.rect.width;
+                    Some(block.x + l + (space / 2.0).max(0.0))
+                }
+                _ => left.map(|inset| block.x + inset + margin(3)).or_else(|| {
+                    right.map(|inset| block.x + block.width - inset - margin(1) - node.rect.width)
+                }),
+            };
+            let target_y = match (top, bottom) {
+                (Some(t), Some(b))
+                    if node.style.margin_auto[0] && node.style.margin_auto[2] && node.style.height.is_some() =>
+                {
+                    let space = block.height - t - b - node.rect.height;
+                    Some(block.y + t + (space / 2.0).max(0.0))
+                }
+                _ => top.map(|inset| block.y + inset + margin(0)).or_else(|| {
+                    bottom.map(|inset| block.y + block.height - inset - margin(2) - node.rect.height)
+                }),
+            };
             // Heights that depend on the containing block: `height: N%`, or
             // auto height with both top and bottom set.
             let vertical_margins = node.style.margin[0].max(0.0) + node.style.margin[2].max(0.0);
@@ -271,9 +290,7 @@ fn apply_positions(
                 }
             }
             let target_y = if stretched_height.is_some() && top.is_none() {
-                bottom.map(|inset| {
-                    block.y + block.height - inset - node.style.margin[2].max(0.0) - node.rect.height
-                })
+                bottom.map(|inset| block.y + block.height - inset - margin(2) - node.rect.height)
             } else {
                 target_y
             };
@@ -477,13 +494,21 @@ fn mark_grid_area(
     }
 }
 
-fn grid_min_breadth(track: &GridTrackBreadth, available: f32, definite: bool) -> f32 {
+fn grid_min_breadth(
+    track: &GridTrackBreadth,
+    available: f32,
+    natural_min: f32,
+    definite: bool,
+) -> f32 {
     match track {
         GridTrackBreadth::Fixed(value) => safe_geometry(*value),
         GridTrackBreadth::Percent(fraction) if definite => {
             safe_geometry(available * fraction.max(0.0))
         }
-        GridTrackBreadth::MinMax(minimum, _) => grid_min_breadth(minimum, available, definite),
+        GridTrackBreadth::Auto | GridTrackBreadth::MinContent => natural_min,
+        GridTrackBreadth::MinMax(minimum, _) => {
+            grid_min_breadth(minimum, available, natural_min, definite)
+        }
         _ => 0.0,
     }
 }
@@ -500,66 +525,78 @@ fn grid_track_plan(
     track: &GridTrackBreadth,
     available: f32,
     natural: f32,
+    natural_min: f32,
     definite: bool,
 ) -> GridTrackPlan {
     let natural = safe_geometry(natural);
+    let natural_min = safe_geometry(natural_min).min(natural);
+    let fixed = |base: f32| GridTrackPlan { base, flex: 0.0, stretch: false, floor: base, limit: None };
     match track {
-        GridTrackBreadth::Fixed(value) => GridTrackPlan {
-            base: safe_geometry(*value),
-            flex: 0.0,
-            stretch: false,
-        },
-        GridTrackBreadth::Percent(fraction) => GridTrackPlan {
-            base: if definite {
-                safe_geometry(available * fraction.max(0.0))
-            } else {
-                natural
-            },
-            flex: 0.0,
-            stretch: false,
-        },
+        GridTrackBreadth::Fixed(value) => fixed(safe_geometry(*value)),
+        GridTrackBreadth::Percent(fraction) => fixed(if definite {
+            safe_geometry(available * fraction.max(0.0))
+        } else {
+            natural
+        }),
         GridTrackBreadth::Fraction(factor) => GridTrackPlan {
             base: if definite { 0.0 } else { natural },
             flex: factor.max(0.0),
             stretch: false,
+            floor: 0.0,
+            limit: None,
         },
         GridTrackBreadth::Auto => GridTrackPlan {
             base: natural,
             flex: 0.0,
             stretch: true,
+            floor: natural_min,
+            limit: None,
         },
+        GridTrackBreadth::MinContent => fixed(natural_min),
+        GridTrackBreadth::MaxContent => fixed(natural),
         GridTrackBreadth::MinMax(minimum, maximum) => {
-            let floor = grid_min_breadth(minimum, available, definite).max(0.0);
+            let floor = grid_min_breadth(minimum, available, natural_min, definite).max(0.0);
             match maximum.as_ref() {
                 GridTrackBreadth::Fraction(factor) => GridTrackPlan {
                     base: if definite { floor } else { floor.max(natural) },
                     flex: factor.max(0.0),
                     stretch: false,
+                    floor,
+                    limit: None,
                 },
                 GridTrackBreadth::Auto => GridTrackPlan {
                     base: floor.max(natural),
                     flex: 0.0,
                     stretch: true,
+                    floor,
+                    limit: None,
                 },
-                GridTrackBreadth::Fixed(value) => GridTrackPlan {
-                    base: floor.max(safe_geometry(*value)),
+                GridTrackBreadth::Fixed(value) => {
+                    let limit = floor.max(safe_geometry(*value));
+                    GridTrackPlan {
+                        base: if definite { floor } else { limit },
+                        flex: 0.0,
+                        stretch: false,
+                        floor,
+                        limit: Some(limit),
+                    }
+                }
+                GridTrackBreadth::Percent(fraction) if definite => GridTrackPlan {
+                    base: floor,
                     flex: 0.0,
                     stretch: false,
+                    floor,
+                    limit: Some(floor.max(safe_geometry(available * fraction.max(0.0)))),
                 },
-                GridTrackBreadth::Percent(fraction) => GridTrackPlan {
-                    base: floor.max(if definite {
-                        safe_geometry(available * fraction.max(0.0))
-                    } else {
-                        natural
-                    }),
+                GridTrackBreadth::MaxContent => GridTrackPlan {
+                    base: if definite { floor } else { floor.max(natural) },
                     flex: 0.0,
                     stretch: false,
+                    floor,
+                    limit: Some(floor.max(natural)),
                 },
-                GridTrackBreadth::MinMax(_, _) => GridTrackPlan {
-                    base: floor.max(natural),
-                    flex: 0.0,
-                    stretch: false,
-                },
+                GridTrackBreadth::MinContent => fixed(floor.max(natural_min)),
+                _ => fixed(floor.max(natural)),
             }
         }
     }
@@ -572,6 +609,7 @@ fn size_grid_tracks(
     available: f32,
     gap: f32,
     natural_sizes: &[f32],
+    natural_min_sizes: &[f32],
     definite: bool,
 ) -> Vec<f32> {
     let count = count.min(MAX_GRID_TRACKS);
@@ -584,6 +622,11 @@ fn size_grid_tracks(
             track,
             available,
             natural_sizes.get(index).copied().unwrap_or(0.0),
+            natural_min_sizes
+                .get(index)
+                .or_else(|| natural_sizes.get(index))
+                .copied()
+                .unwrap_or(0.0),
             definite,
         ));
     }
@@ -600,16 +643,57 @@ fn size_grid_tracks(
             .map(|(size, _)| *size)
             .sum();
         if total > available && flexible > 0.0 {
-            let fixed = total - flexible;
-            let scale = ((available - fixed).max(0.0) / flexible).clamp(0.0, 1.0);
-            for (size, plan) in sizes.iter_mut().zip(&plans) {
-                if plan.stretch {
-                    *size = safe_geometry(*size * scale);
+            // Shrink proportionally, but not below each track's min-content
+            // floor; tracks that hit their floor freeze and the rest absorb
+            // the remaining overflow.
+            let mut frozen = vec![false; sizes.len()];
+            for _ in 0..4 {
+                let total: f32 = sizes.iter().sum::<f32>() + gaps;
+                let shrinkable: f32 = sizes
+                    .iter()
+                    .zip(&plans)
+                    .zip(&frozen)
+                    .filter(|((_, plan), frozen)| plan.stretch && !**frozen)
+                    .map(|((size, _), _)| *size)
+                    .sum();
+                if total <= available + 0.01 || shrinkable <= 0.0 {
+                    break;
+                }
+                let scale = ((shrinkable - (total - available)).max(0.0) / shrinkable).clamp(0.0, 1.0);
+                for ((size, plan), frozen) in sizes.iter_mut().zip(&plans).zip(frozen.iter_mut()) {
+                    if plan.stretch && !*frozen {
+                        let scaled = safe_geometry(*size * scale);
+                        if scaled <= plan.floor {
+                            *size = plan.floor.min(*size);
+                            *frozen = true;
+                        } else {
+                            *size = scaled;
+                        }
+                    }
                 }
             }
         }
     }
     let mut free = (available - gaps - sizes.iter().sum::<f32>()).max(0.0);
+    // Maximize tracks: grow tracks with a growth limit toward it.
+    if definite && free > 0.0 {
+        for _ in 0..4 {
+            let growable: Vec<usize> = (0..sizes.len())
+                .filter(|&i| plans[i].limit.is_some_and(|limit| limit > sizes[i] + 0.01))
+                .collect();
+            if growable.is_empty() || free <= 0.01 {
+                break;
+            }
+            let share = free / growable.len() as f32;
+            for i in growable {
+                let limit = plans[i].limit.unwrap_or(sizes[i]);
+                let grown = (sizes[i] + share).min(limit);
+                free -= grown - sizes[i];
+                sizes[i] = safe_geometry(grown);
+            }
+        }
+        free = free.max(0.0);
+    }
     let flex_sum: f32 = plans.iter().map(|plan| plan.flex).sum();
     if flex_sum > 0.0 {
         if definite {
@@ -1666,6 +1750,13 @@ impl<'a> Flow<'a> {
                 }
                 (Some(width), None) => content_height = Some(width / ratio),
                 (None, Some(height)) => content_width = Some(height * ratio),
+                (None, None) if self.tag_is(id, "svg") && available.is_finite() && available > 0.0 => {
+                    // An inline <svg> with only a viewBox has an aspect ratio but
+                    // no natural width: it fills its containing block.
+                    let width = safe_geometry((available - horizontal_decoration(&style)).max(0.0));
+                    content_width = Some(width);
+                    content_height = Some(width / ratio);
+                }
                 (None, None) => {
                     content_width = Some(natural_width);
                     content_height = Some(natural_height);
@@ -2020,15 +2111,10 @@ impl<'a> Flow<'a> {
         }
         let start_x = self.x;
         let start_y = self.y;
-        if self.is_img(id)
-        {
-            return self.image_node(
-                id,
-                link,
-                self.right - self.line_start,
-                Some(effective),
-                true,
-            );
+        if self.is_img(id) {
+            // A replaced element keeps its own sizing whatever its display.
+            let own = self.style(id);
+            return self.image_node(id, link, self.right - self.line_start, Some(own), true);
         }
         if self
             .doc
@@ -2248,48 +2334,93 @@ impl<'a> Flow<'a> {
     /// Min-content width: the longest unbreakable word of the rendered text,
     /// plus horizontal padding and border. Used as a flex item's automatic
     /// minimum size so shrinking never squeezes text below one word per line.
+    /// Border-box min-content width: the narrowest the element can be
+    /// without overflowing (longest word, or a whole unbreakable run).
     fn min_content_width(&self, id: NodeId, style: &ComputedStyle) -> f32 {
-        let mut best = 0.0f32;
-        let mut stack = vec![(id, 0usize)];
-        while let Some((node, depth)) = stack.pop() {
-            let node_style = self.style(node);
-            if node_style.display == Display::None || depth > 48 {
-                continue;
+        let _ = style;
+        self.min_content(id, 0)
+    }
+
+    /// A grid item's min-content contribution: its min-content size (or
+    /// definite width), floored by min-width, plus margins.
+    fn min_content_contribution(&self, id: NodeId, style: &ComputedStyle, containing: f32) -> f32 {
+        let decorations = horizontal_decoration(style);
+        let mut size = match resolve_width(style.width, containing) {
+            Some(width) if !style.width.is_relative() => {
+                if style.box_sizing == BoxSizing::BorderBox { width.max(decorations) } else { width + decorations }
             }
-            if node != id && is_out_of_flow(node_style.position) {
-                continue;
-            }
-            match self.doc.nodes.get(node).map(|n| &n.kind) {
-                Some(NodeKind::Text(text)) => {
-                    for word in text.split_whitespace() {
-                        let w: f32 = word.chars().map(|c| self.advance(c, &node_style)).sum();
-                        best = best.max(w);
-                    }
-                }
-                Some(NodeKind::Element { .. }) => {
-                    if self.is_img(node) || self.control_kind(node).is_some() {
-                        best = best.max(self.max_content_width(node, depth));
-                        continue;
-                    }
-                    if let Some(width) = resolve_width(node_style.width, 0.0)
-                        .filter(|_| !node_style.width.is_relative())
-                    {
-                        best = best.max(width);
-                        continue;
-                    }
-                    if let Some(node_ref) = self.doc.nodes.get(node) {
-                        for &child in &node_ref.children {
-                            stack.push((child, depth + 1));
-                        }
-                    }
-                }
-                _ => {}
-            }
+            _ => self.min_content(id, 0),
+        };
+        if let Some(min) = resolve_width(style.min_width, containing) {
+            let min = if style.box_sizing == BoxSizing::BorderBox { min } else { min + decorations };
+            size = size.max(min);
         }
-        best + style.padding[1].max(0.0)
-            + style.padding[3].max(0.0)
-            + style.border_width[1].max(0.0)
-            + style.border_width[3].max(0.0)
+        size + style.margin[1].max(0.0) + style.margin[3].max(0.0)
+    }
+
+    fn min_content(&self, id: NodeId, depth: usize) -> f32 {
+        let style = self.style(id);
+        if style.display == Display::None || depth > 48 {
+            return 0.0;
+        }
+        let nowrap = matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre);
+        match self.doc.nodes.get(id).map(|node| &node.kind) {
+            Some(NodeKind::Text(text)) => {
+                if nowrap {
+                    return self.max_content_width(id, depth);
+                }
+                return text
+                    .split_whitespace()
+                    .map(|word| {
+                        style
+                            .text_transform
+                            .apply(word)
+                            .chars()
+                            .map(|c| self.advance(c, &style))
+                            .sum::<f32>()
+                    })
+                    .fold(0.0, f32::max);
+            }
+            Some(NodeKind::Element { .. }) => {}
+            _ => return 0.0,
+        }
+        let decorations = horizontal_decoration(&style);
+        if let Some(width) = resolve_width(style.width, 0.0).filter(|_| !style.width.is_relative()) {
+            return if style.box_sizing == BoxSizing::BorderBox { width.max(decorations) } else { width + decorations };
+        }
+        if self.is_img(id) || self.control_kind(id).is_some() || nowrap {
+            return self.max_content_width(id, depth);
+        }
+        let row_flex = matches!(style.display, Display::Flex | Display::InlineFlex)
+            && matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse)
+            && style.flex_wrap == FlexWrap::NoWrap;
+        let mut best = 0.0f32;
+        let mut sum = 0.0f32;
+        let mut items = 0usize;
+        for &child in self.doc.nodes.get(id).map(|n| n.children.as_slice()).unwrap_or(&[]) {
+            let child_style = self.style(child);
+            if child_style.display == Display::None || is_out_of_flow(child_style.position) {
+                continue;
+            }
+            let width = self.min_content(child, depth + 1)
+                + child_style.margin[1].max(0.0)
+                + child_style.margin[3].max(0.0);
+            if width > 0.0 {
+                items += 1;
+            }
+            best = best.max(width);
+            sum += width;
+        }
+        let content = if row_flex {
+            sum + style.column_gap.max(0.0) * items.saturating_sub(1) as f32
+        } else {
+            best
+        };
+        let mut size = content + decorations;
+        if let Some(min) = resolve_width(style.min_width, 0.0).filter(|_| !style.min_width.is_relative()) {
+            size = size.max(if style.box_sizing == BoxSizing::BorderBox { min } else { min + decorations });
+        }
+        size
     }
 
     /// Clamp shrunk flex items to their automatic minimum (min-content unless
@@ -2455,6 +2586,7 @@ impl<'a> Flow<'a> {
             let intrinsic = self.intrinsic_main(child, &child_style, true);
             let specified = child_style
                 .flex_basis
+                .and_then(|basis| resolve_width(basis, content_width))
                 .map(|basis| constrain_used_width(&child_style, content_width, basis))
                 .or_else(|| resolve_style_width(&child_style, content_width));
             let base = specified
@@ -2557,8 +2689,19 @@ impl<'a> Flow<'a> {
 
         let natural_cross = lines.iter().map(|line| line.cross_size).sum::<f32>()
             + line_gap * lines.len().saturating_sub(1) as f32;
+        // An auto height is still bounded by min/max-height.
+        let definite_cross = resolve_style_height(&style).or_else(|| {
+            let mut cross = natural_cross;
+            if let Some(max) = style.max_height {
+                cross = cross.min(height_to_content_size(&style, max));
+            }
+            if let Some(min) = style.min_height {
+                cross = cross.max(height_to_content_size(&style, min));
+            }
+            ((cross - natural_cross).abs() > 0.5).then_some(cross)
+        });
         let (_container_cross, line_offset, distributed_gap) =
-            if let Some(container_cross) = resolve_style_height(&style) {
+            if let Some(container_cross) = definite_cross {
                 let spare = (container_cross - natural_cross).max(0.0);
                 let count = lines.len();
                 let (offset, extra_gap) = match style.align_content {
@@ -2589,7 +2732,7 @@ impl<'a> Flow<'a> {
             };
         let lines_cross = lines.iter().map(|line| line.cross_size).sum::<f32>()
             + (line_gap + distributed_gap) * lines.len().saturating_sub(1) as f32;
-        let content_height = resolve_style_height(&style).unwrap_or(lines_cross);
+        let content_height = definite_cross.unwrap_or(lines_cross);
         if style.flex_wrap == FlexWrap::WrapReverse {
             let mut cursor = line_offset;
             for line in &mut lines {
@@ -2730,6 +2873,7 @@ impl<'a> Flow<'a> {
         available: f32,
         style: ComputedStyle,
     ) -> LayoutBox {
+        let (start_x, start_y) = (self.x, self.y);
         // The wrapped horizontal-row path is handled above. This path retains
         // the one-line subset for nowrap rows and column directions, with
         // element children, px/em/rem gaps, and common grow/shrink/basis and
@@ -2827,10 +2971,16 @@ impl<'a> Flow<'a> {
             };
             let specified = if horizontal {
                 cs.flex_basis
+                    .and_then(|basis| resolve_width(basis, content_width))
                     .map(|basis| constrain_used_width(&cs, content_width, basis))
                     .or_else(|| resolve_style_width(&cs, content_width))
             } else {
                 cs.flex_basis
+                    .and_then(|basis| match basis {
+                        // Percentages of an indefinite column height act as auto.
+                        Width::Px(px) => Some(px),
+                        _ => None,
+                    })
                     .map(|basis| height_to_content_size(&cs, basis))
                     .or_else(|| resolve_style_height(&cs))
             };
@@ -3072,17 +3222,44 @@ impl<'a> Flow<'a> {
                 + between;
             children.push(item);
         }
+        let clamp_auto_height = |height: f32| {
+            let mut height = height;
+            if let Some(max) = style.max_height {
+                height = height.min(height_to_content_size(&style, max));
+            }
+            if let Some(min) = style.min_height {
+                height = height.max(height_to_content_size(&style, min));
+            }
+            height
+        };
         let content_height = if horizontal {
-            cross_limit
-                .unwrap_or_else(|| {
-                    children
+            match cross_limit {
+                Some(limit) => limit.max(0.0),
+                None => {
+                    let natural = children
                         .iter()
                         .map(|c| c.rect.y + c.rect.height - content_y)
                         .fold(0.0, f32::max)
-                })
-                .max(0.0)
+                        .max(0.0);
+                    let clamped = clamp_auto_height(natural);
+                    if clamped > natural + 0.5 && style.height.is_none() {
+                        // min-height makes the line taller than its items:
+                        // lay out again with that cross size, so items stretch
+                        // and align within it.
+                        let mut definite = style.clone();
+                        definite.height = Some(height_for_content_size(&style, clamped));
+                        self.x = start_x;
+                        self.y = start_y;
+                        let mut laid_out =
+                            self.flex_node_with_style(id, inherited_link, available, definite);
+                        laid_out.style = style;
+                        return laid_out;
+                    }
+                    clamped
+                }
+            }
         } else {
-            resolve_style_height(&style).unwrap_or(offset)
+            resolve_style_height(&style).unwrap_or_else(|| clamp_auto_height(offset))
         };
         let outer_width = content_width
             + style.padding[1].max(0.0)
@@ -3341,8 +3518,10 @@ impl<'a> Flow<'a> {
         let row_gap = style.row_gap.max(0.0);
 
         let mut natural_columns = vec![0.0f32; column_count];
+        let mut natural_min_columns = vec![0.0f32; column_count];
         for placement in &placements {
             let child_style = self.style(placement.node);
+            let natural_min = self.min_content_contribution(placement.node, &child_style, content_width);
             let natural = self.intrinsic_main(placement.node, &child_style, true).max(
                 constrain_used_width(
                     &child_style,
@@ -3366,9 +3545,13 @@ impl<'a> Flow<'a> {
                 continue;
             }
             let share = natural / placement.column_span.max(1) as f32;
+            let min_share = natural_min.min(natural) / placement.column_span.max(1) as f32;
             for column in spanned {
                 if let Some(track) = natural_columns.get_mut(column) {
                     *track = track.max(share);
+                }
+                if let Some(track) = natural_min_columns.get_mut(column) {
+                    *track = track.max(min_share);
                 }
             }
         }
@@ -3379,6 +3562,7 @@ impl<'a> Flow<'a> {
             content_width,
             column_gap,
             &natural_columns,
+            &natural_min_columns,
             true,
         );
         let column_used = column_sizes.iter().sum::<f32>()
@@ -3466,6 +3650,7 @@ impl<'a> Flow<'a> {
             row_count,
             available_height,
             row_gap,
+            &natural_rows,
             &natural_rows,
             container_height_is_definite,
         );
@@ -3976,15 +4161,17 @@ impl<'a> Flow<'a> {
         if self.control_kind(id).is_some() {
             return self.control_box(id, inherited_link, style, available, false);
         }
+        // Horizontal margins may be negative (e.g. a `.row { margin: 0 -15px }`
+        // that widens past its parent's padding).
         let margin_left = if style.margin_auto[3] {
             0.0
         } else {
-            style.margin[3].max(0.0)
+            safe_coordinate(style.margin[3])
         };
         let margin_right = if style.margin_auto[1] {
             0.0
         } else {
-            style.margin[1].max(0.0)
+            safe_coordinate(style.margin[1])
         };
         let node_y = self.y + style.margin[0].max(0.0);
         let horizontal_decoration = style.padding[1].max(0.0)
@@ -4007,7 +4194,7 @@ impl<'a> Flow<'a> {
         } else {
             margin_left
         };
-        let node_x = safe_geometry(self.x + used_margin_left);
+        let node_x = safe_coordinate(self.x + used_margin_left);
         let content_x = node_x + style.border_width[3].max(0.0) + style.padding[3].max(0.0);
         let content_y = node_y + style.border_width[0].max(0.0) + style.padding[0].max(0.0);
         let inner_right = content_x + content_width;
@@ -4085,16 +4272,22 @@ impl<'a> Flow<'a> {
                     local.apply_clear(child_style.clear);
                     previous_block_bottom_margin = None;
                 }
-                let top_margin = child_style.margin[0].max(0.0);
+                // Margins are signed; the child itself adds only the positive
+                // part of its top margin, so apply the rest here.
+                let signed = |value: f32| if value.is_finite() { value.clamp(-MAX_GEOMETRY, MAX_GEOMETRY) } else { 0.0 };
+                let top_margin = signed(child_style.margin[0]);
+                let applied_by_child = top_margin.max(0.0);
                 if let Some(previous_bottom_margin) = previous_block_bottom_margin {
-                    let collapsed_margin = previous_bottom_margin.max(top_margin);
-                    local.y = safe_geometry(
-                        local.y + collapsed_margin - previous_bottom_margin - top_margin,
+                    let collapsed_margin = collapse_margins(previous_bottom_margin, top_margin);
+                    local.y = safe_coordinate(
+                        local.y + collapsed_margin - previous_bottom_margin - applied_by_child,
                     );
+                } else if top_margin < 0.0 {
+                    local.y = safe_coordinate(local.y + top_margin);
                 }
                 let child_box = local.block_node(child, link.clone(), content_width);
-                let bottom_margin = child_style.margin[2].max(0.0);
-                local.y = safe_geometry(child_box.rect.y + child_box.rect.height + bottom_margin);
+                let bottom_margin = signed(child_style.margin[2]);
+                local.y = safe_coordinate(child_box.rect.y + child_box.rect.height + bottom_margin);
                 previous_block_bottom_margin = Some(bottom_margin);
                 local.refresh_line_bounds();
                 local.x = local.line_start;
@@ -4678,6 +4871,121 @@ mod tests {
             find_node(&tree, node).unwrap().rect.x
         };
         assert!(x("c") < x("b") && x("b") < x("a"), "{} {} {}", x("c"), x("b"), x("a"));
+    }
+
+    #[test]
+    fn percentage_flex_basis_and_flex_shorthand() {
+        let doc = crate::html::parse(
+            r#"<style>.c:not(.x)>.col{flex-basis:0;flex-grow:1}.c>.col[style*=flex-basis]{flex-grow:0}</style>
+            <div class="c" style="display:flex;width:400px"><div id="a" class="col" style="flex-basis:25%">aaa</div><div id="b" class="col" style="flex-basis:75%">bbb</div></div>
+            <div style="display:flex;width:400px"><div id="c" style="flex:1 1 0%">long long text</div><div id="d" style="flex:1 1 0%">x</div><div id="e" style="flex:0 0 50%">y</div></div>"#,
+        );
+        let styles = crate::css::compute_styles(&doc);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 500.0, &font);
+        let w = |name: &str| {
+            let node = (0..doc.nodes.len()).find(|&i| doc.attr(i, "id") == Some(name)).unwrap();
+            find_node(&tree, node).unwrap().rect.width
+        };
+        assert!((w("a") - 100.0).abs() < 1.0, "{}", w("a"));
+        assert!((w("b") - 300.0).abs() < 1.0, "{}", w("b"));
+        assert!((w("c") - 100.0).abs() < 1.0, "{}", w("c"));
+        assert!((w("d") - 100.0).abs() < 1.0, "{}", w("d"));
+        assert!((w("e") - 200.0).abs() < 1.0, "{}", w("e"));
+    }
+
+    #[test]
+    fn flex_containers_respect_min_height() {
+        let doc = crate::html::parse(
+            r#"<div id="row" style="display:flex;min-height:300px"><div id="col" style="display:flex;flex-direction:column;justify-content:flex-end"><p id="t" style="margin:0;height:20px">hi</p></div></div>
+            <div id="wrap" style="display:flex;flex-wrap:wrap;min-height:100px"><i style="width:10px;height:10px"></i></div>
+            <div id="column" style="display:flex;flex-direction:column;min-height:120px"><i style="height:10px"></i></div>"#,
+        );
+        let styles = crate::css::compute_styles(&doc);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 500.0, &font);
+        let rect = |name: &str| {
+            let node = (0..doc.nodes.len()).find(|&i| doc.attr(i, "id") == Some(name)).unwrap();
+            find_node(&tree, node).unwrap().rect
+        };
+        assert!((rect("row").height - 300.0).abs() < 0.5, "{:?}", rect("row"));
+        // The stretched column item puts its content at the bottom.
+        assert!((rect("t").y + 20.0 - (rect("row").y + 300.0)).abs() < 0.5, "{:?}", rect("t"));
+        assert!((rect("wrap").height - 100.0).abs() < 0.5, "{:?}", rect("wrap"));
+        assert!((rect("column").height - 120.0).abs() < 0.5, "{:?}", rect("column"));
+    }
+
+    #[test]
+    fn min_content_tracks_and_percentage_growth_limits() {
+        let doc = crate::html::parse(
+            r#"<div style="display:grid;width:800px;grid-template-columns:min-content min-content 0 minmax(100px,100%)">
+              <b id="logo" style="width:60px;height:10px"></b>
+              <nav id="nav" style="min-width:0"><ul style="display:flex;margin:0;padding:0"><li style="display:flex"><a id="a" style="padding:0 10px">Articles</a></li><li style="display:flex"><a style="padding:0 10px">Books</a></li></ul></nav>
+              <i></i>
+              <div id="rest">search</div>
+            </div>
+            <div style="display:grid;width:800px;grid-template-columns:minmax(100px,300px) 1fr"><p id="capped" style="margin:0">x</p><p style="margin:0">y</p></div>"#,
+        );
+        let styles = crate::css::compute_styles(&doc);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 900.0, &font);
+        let rect = |name: &str| {
+            let node = (0..doc.nodes.len()).find(|&i| doc.attr(i, "id") == Some(name)).unwrap();
+            find_node(&tree, node).unwrap().rect
+        };
+        let a = rect("a");
+        let nav = rect("nav");
+        // The nav's min-content track holds both padded links side by side.
+        assert!(nav.x >= rect("logo").x + 60.0 - 0.5, "{nav:?}");
+        assert!(nav.width >= a.width + 50.0, "{nav:?} {a:?}");
+        // The minmax(100px, 100%) track takes the remaining space.
+        assert!((rect("rest").x + rect("rest").width - (rect("logo").x + 800.0)).abs() < 1.0, "{:?}", rect("rest"));
+        // minmax(100px, 300px) grows to its limit but no further; 1fr takes the rest.
+        assert!((rect("capped").width - 300.0).abs() < 1.0, "{:?}", rect("capped"));
+    }
+
+    #[test]
+    fn absolute_boxes_honor_negative_and_auto_margins() {
+        let doc = crate::html::parse(
+            r#"<div style="position:relative;width:400px;height:300px">
+              <div id="neg" style="position:absolute;left:50%;width:100px;margin-left:-50px;height:10px"></div>
+              <div id="auto" style="position:absolute;left:0;right:0;top:0;bottom:0;margin:auto;width:200px;height:100px"></div>
+            </div>"#,
+        );
+        let styles = crate::css::compute_styles(&doc);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 600.0, &font);
+        let rect = |name: &str| {
+            let node = (0..doc.nodes.len()).find(|&i| doc.attr(i, "id") == Some(name)).unwrap();
+            find_node(&tree, node).unwrap().rect
+        };
+        let container_x = rect("neg").x - 150.0;
+        assert!((rect("neg").x - (8.0 + 150.0)).abs() < 0.5, "{:?}", rect("neg"));
+        assert!((rect("auto").x - (container_x + 100.0)).abs() < 0.5, "{:?}", rect("auto"));
+        assert!((rect("auto").y - (8.0 + 100.0)).abs() < 0.5, "{:?}", rect("auto"));
+    }
+
+    #[test]
+    fn negative_margins_in_normal_flow() {
+        let doc = crate::html::parse(
+            r#"<body style="margin:0"><div style="padding:0 15px;width:300px">
+              <div id="row" style="margin:0 -15px;height:10px"></div>
+              <div id="a" style="height:20px;margin-bottom:10px"></div>
+              <div id="b" style="height:20px;margin-top:-30px"></div>
+              <div id="c" style="height:20px;margin-top:-5px"></div>
+            </div></body>"#,
+        );
+        let styles = crate::css::compute_styles(&doc);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 600.0, &font);
+        let rect = |name: &str| {
+            let node = (0..doc.nodes.len()).find(|&i| doc.attr(i, "id") == Some(name)).unwrap();
+            find_node(&tree, node).unwrap().rect
+        };
+        assert!((rect("row").x - 0.0).abs() < 0.5 && (rect("row").width - 330.0).abs() < 0.5, "{:?}", rect("row"));
+        // 10px and -30px collapse to -20px: b overlaps a.
+        assert!((rect("b").y - (rect("a").y + 20.0 - 20.0)).abs() < 0.5, "{:?} {:?}", rect("a"), rect("b"));
+        assert!((rect("c").y - (rect("b").y + 15.0)).abs() < 0.5, "{:?}", rect("c"));
     }
 
     #[test]
