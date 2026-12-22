@@ -155,6 +155,21 @@ struct Winner {
     inline_style: bool,
     specificity: (u32, u32, u32),
     order: usize,
+    /// When this declaration was recorded; the cascade records them in
+    /// source order, so this breaks ties between declarations of one rule.
+    seq: u64,
+}
+
+thread_local! {
+    static WINNER_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn next_winner_seq() -> u64 {
+    WINNER_SEQ.with(|seq| {
+        let next = seq.get().wrapping_add(1);
+        seq.set(next);
+        next
+    })
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -262,7 +277,12 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
         custom_properties[id] = custom.clone();
 
         let mut resolved_winners = std::collections::HashMap::new();
-        for (name, winner) in &winners {
+        // Resolve in cascade order so that, within one rule, a later longhand
+        // beats an earlier shorthand (e.g. `background: var(--x)` then
+        // `background-size`).
+        let mut ordered_winners = winners.iter().collect::<Vec<_>>();
+        ordered_winners.sort_unstable_by_key(|(_, winner)| (winner.order, winner.seq));
+        for (name, winner) in ordered_winners {
             if name.starts_with("--") {
                 continue;
             }
@@ -1409,6 +1429,7 @@ fn consider(
                 inline_style,
                 specificity,
                 order,
+                seq: next_winner_seq(),
             },
         );
     }
@@ -1611,6 +1632,68 @@ fn is_valid_declaration(name: &str, value: &str) -> bool {
     }
 }
 
+/// `inherit` on non-inherited properties: copy the parent's computed value.
+/// (Inherited properties already start from the parent's values.)
+fn apply_explicit_inherit(
+    style: &mut ComputedStyle,
+    w: &std::collections::HashMap<String, Winner>,
+    parent: Option<&ComputedStyle>,
+) {
+    let Some(parent) = parent else { return };
+    let inherits = |name: &str| get(w, name).is_some_and(|v| v.trim().eq_ignore_ascii_case("inherit"));
+    if inherits("display") {
+        style.display = parent.display;
+        style.display_contents = parent.display_contents;
+    }
+    macro_rules! copy {
+        ($($name:literal => $($field:ident).+),* $(,)?) => {
+            $(if inherits($name) { style.$($field).+ = parent.$($field).+.clone(); })*
+        };
+    }
+    copy! {
+        "box-sizing" => box_sizing,
+        "flex-direction" => flex_direction,
+        "flex-wrap" => flex_wrap,
+        "flex-grow" => flex_grow,
+        "flex-shrink" => flex_shrink,
+        "flex-basis" => flex_basis,
+        "row-gap" => row_gap,
+        "column-gap" => column_gap,
+        "justify-content" => justify_content,
+        "align-items" => align_items,
+        "align-content" => align_content,
+        "justify-items" => justify_items,
+        "grid-template-columns" => grid_template_columns,
+        "grid-template-rows" => grid_template_rows,
+        "grid-auto-flow" => grid_auto_flow,
+        "background-color" => background,
+        "background-image" => background_image,
+        "width" => width,
+        "min-width" => min_width,
+        "max-width" => max_width,
+        "height" => height,
+        "min-height" => min_height,
+        "max-height" => max_height,
+        "overflow-x" => overflow_x,
+        "overflow-y" => overflow_y,
+        "z-index" => z_index,
+        "order" => order,
+        "vertical-align" => vertical_align,
+        "aspect-ratio" => aspect_ratio,
+    }
+    for (side, name) in ["margin-top", "margin-right", "margin-bottom", "margin-left"].iter().enumerate() {
+        if inherits(name) {
+            style.margin[side] = parent.margin[side];
+            style.margin_auto[side] = parent.margin_auto[side];
+        }
+    }
+    for (side, name) in ["padding-top", "padding-right", "padding-bottom", "padding-left"].iter().enumerate() {
+        if inherits(name) {
+            style.padding[side] = parent.padding[side];
+        }
+    }
+}
+
 fn apply_winners(
     style: &mut ComputedStyle,
     w: &std::collections::HashMap<String, Winner>,
@@ -1689,6 +1772,14 @@ fn apply_winners(
     }
     if let Some(x) = get(w, "aspect-ratio") {
         style.aspect_ratio = parse_aspect_ratio(x);
+    }
+    if let Some(x) = get(w, "order") {
+        let x = x.trim();
+        style.order = if is_math_function(x) {
+            eval_math(x, style.font_size, 16.0).map_or(0, |v| v.px.round() as i32)
+        } else {
+            x.parse::<i32>().unwrap_or(0)
+        };
     }
     if let Some(x) = get(w, "vertical-align") {
         style.vertical_align = match x.trim().to_ascii_lowercase().as_str() {
@@ -2235,6 +2326,7 @@ fn apply_winners(
                 .unwrap_or(ObjectPosition::CENTER),
         };
     }
+    apply_explicit_inherit(style, w, parent);
 }
 fn get<'a>(w: &'a std::collections::HashMap<String, Winner>, n: &str) -> Option<&'a str> {
     w.get(n).map(|x| x.value.as_str())
@@ -10541,6 +10633,35 @@ mod grid_tests {
         assert!(out.contains("url('data:image/svg+xml,<g transform=\"translate(1 2)\"/>')}.b"), "{out}");
         assert!(out.contains("url(\"https://a.test/css/i(1).png\")}.c"), "{out}");
         assert!(out.contains("url(\"https://a.test/css/x.png\")"), "{out}");
+    }
+
+    #[test]
+    fn explicit_inherit_copies_non_inherited_properties() {
+        let doc = crate::html::parse(
+            r#"<style>ul{display:flex;justify-content:space-between;padding:5px;width:300px}div{display:inherit;justify-content:inherit;padding-left:inherit;width:inherit}</style><ul><div><div>x</div></div></ul>"#,
+        );
+        let styles = compute_styles(&doc);
+        let divs = doc.elements_by_tag("div");
+        for &div in &divs {
+            assert_eq!(styles[div].display, Display::Flex);
+            assert_eq!(styles[div].justify_content, styles[doc.elements_by_tag("ul")[0]].justify_content);
+            assert_eq!(styles[div].padding[3], 5.0);
+            assert_eq!(styles[div].width, crate::model::Width::Px(300.0));
+        }
+    }
+
+    #[test]
+    fn later_longhand_beats_earlier_var_shorthand_in_same_rule() {
+        let body = "<p></p>".repeat(64);
+        let doc = crate::html::parse(&format!(
+            "<style>p{{--m:5px;margin:var(--m);margin-left:1px;padding-top:2px;padding:var(--m)}}</style>{body}"
+        ));
+        let styles = compute_styles(&doc);
+        for p in doc.elements_by_tag("p") {
+            assert_eq!(styles[p].margin[3], 1.0);
+            assert_eq!(styles[p].margin[0], 5.0);
+            assert_eq!(styles[p].padding[0], 5.0);
+        }
     }
 
     #[test]

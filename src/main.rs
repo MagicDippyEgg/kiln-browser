@@ -540,7 +540,7 @@ fn load_page_from_resource_once(
         eprintln!("[trace] source bytes={} links={}", source.len(), document.elements_by_tag("link").len());
     }
     let initial_base_url = resolve_document_base_url(&document, &final_url);
-    let script_urls = external_script_urls(&document, initial_base_url.as_str());
+    let script_urls = external_script_urls(&document, initial_base_url.as_str(), None);
     let https_document = initial_base_url.scheme() == "https";
     let (sheets_loaded, prefetched) = std::thread::scope(|scope| {
         let prefetch = scope.spawn(|| prefetch_scripts(&script_urls, https_document));
@@ -935,11 +935,13 @@ struct ScriptPrefetchState {
 
 type ScriptPrefetch = std::cell::RefCell<ScriptPrefetchState>;
 
-/// URLs of the external scripts the parsed document will run, in order.
-fn external_script_urls(doc: &Document, document_url: &str) -> Vec<String> {
+/// URLs of the external scripts the parsed document will run, in order;
+/// with `after`, only scripts created after that node (earlier ones ran).
+fn external_script_urls(doc: &Document, document_url: &str, after: Option<NodeId>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     doc.elements_by_tag("script")
         .into_iter()
+        .filter(|&id| after.is_none_or(|after| id >= after))
         .filter(|&id| !inside_template(doc, id) && doc.attr(id, "src").is_some())
         .filter(|&id| match doc.attr(id, "type").map(str::trim) {
             None | Some("") => true,
@@ -984,7 +986,7 @@ fn load_script_source(
     // not-yet-requested script now in the document.
     let mut state = prefetched.borrow_mut();
     if state.requested.len() < MAX_PREFETCHED_SCRIPTS * 2 {
-        let mut batch = external_script_urls(doc, document_url)
+        let mut batch = external_script_urls(doc, document_url, Some(id))
             .into_iter()
             .filter(|candidate| !state.requested.contains(candidate))
             .collect::<Vec<_>>();

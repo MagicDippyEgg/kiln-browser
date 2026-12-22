@@ -488,6 +488,14 @@ fn grid_min_breadth(track: &GridTrackBreadth, available: f32, definite: bool) ->
     }
 }
 
+fn grid_track_is_flexible(track: &GridTrackBreadth) -> bool {
+    match track {
+        GridTrackBreadth::Fraction(_) => true,
+        GridTrackBreadth::MinMax(_, maximum) => matches!(maximum.as_ref(), GridTrackBreadth::Fraction(_)),
+        _ => false,
+    }
+}
+
 fn grid_track_plan(
     track: &GridTrackBreadth,
     available: f32,
@@ -2397,6 +2405,15 @@ impl<'a> Flow<'a> {
         }
     }
 
+    /// `id`'s children in flex/grid `order` (stable: ties keep DOM order).
+    fn ordered_children(&self, id: NodeId) -> Vec<NodeId> {
+        let mut children = self.doc.nodes.get(id).map(|node| node.children.clone()).unwrap_or_default();
+        if children.iter().any(|&child| self.style(child).order != 0) {
+            children.sort_by_key(|&child| self.style(child).order);
+        }
+        children
+    }
+
     fn flex_row_wrapped(
         &mut self,
         id: NodeId,
@@ -2418,12 +2435,7 @@ impl<'a> Flow<'a> {
         let main_size = safe_geometry(content_width);
         let main_gap = style.column_gap.max(0.0);
         let line_gap = style.row_gap.max(0.0);
-        let ids: Vec<NodeId> = self
-            .doc
-            .nodes
-            .get(id)
-            .map(|node| node.children.clone())
-            .unwrap_or_default()
+        let ids: Vec<NodeId> = self.ordered_children(id)
             .into_iter()
             .filter(|&child| {
                 self.style(child).display != Display::None
@@ -2756,12 +2768,7 @@ impl<'a> Flow<'a> {
             style.row_gap
         }
         .max(0.0);
-        let ids: Vec<NodeId> = self
-            .doc
-            .nodes
-            .get(id)
-            .map(|n| n.children.clone())
-            .unwrap_or_default()
+        let ids: Vec<NodeId> = self.ordered_children(id)
             .into_iter()
             .filter(|child| {
                 self.style(*child).display != Display::None
@@ -3127,12 +3134,7 @@ impl<'a> Flow<'a> {
             safe_geometry(node_x + style.border_width[3].max(0.0) + style.padding[3].max(0.0));
         let content_y =
             safe_geometry(node_y + style.border_width[0].max(0.0) + style.padding[0].max(0.0));
-        let ids: Vec<NodeId> = self
-            .doc
-            .nodes
-            .get(id)
-            .map(|node| node.children.clone())
-            .unwrap_or_default()
+        let ids: Vec<NodeId> = self.ordered_children(id)
             .into_iter()
             .filter(|child| {
                 self.style(*child).display != Display::None
@@ -3351,8 +3353,20 @@ impl<'a> Flow<'a> {
                     + child_style.border_width[1].max(0.0)
                     + child_style.border_width[3].max(0.0),
             );
+            let spanned = placement.column..placement.column + placement.column_span;
+            // CSS Grid §11.5: items spanning a flexible track don't size the
+            // intrinsic tracks; the fr tracks absorb them instead.
+            if placement.column_span > 1
+                && spanned.clone().any(|column| {
+                    grid_track_is_flexible(
+                        style.grid_template_columns.get(column).unwrap_or(&style.grid_auto_columns),
+                    )
+                })
+            {
+                continue;
+            }
             let share = natural / placement.column_span.max(1) as f32;
-            for column in placement.column..placement.column + placement.column_span {
+            for column in spanned {
                 if let Some(track) = natural_columns.get_mut(column) {
                     *track = track.max(share);
                 }
@@ -4636,6 +4650,34 @@ mod tests {
         let wide = find_node(&tree, element("wide")).unwrap();
         assert!(wide.rect.width.is_finite() && wide.rect.width > 0.0);
         assert!(find_node(&tree, element("overflow")).is_none());
+    }
+
+    #[test]
+    fn items_spanning_fr_tracks_do_not_size_intrinsic_tracks() {
+        let doc = crate::html::parse(
+            r#"<div style="display:grid;width:572px;gap:16px;grid-template-columns:1fr 1fr max-content 1fr 1fr;grid-template-areas:'title title media media media'"><p id="t" style="grid-area:title;margin:0">Headline text</p><div id="m" style="grid-area:media;width:600px;height:10px"></div></div>"#,
+        );
+        let styles = crate::css::compute_styles(&doc);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 700.0, &font);
+        let node = (0..doc.nodes.len()).find(|&i| doc.attr(i, "id") == Some("t")).unwrap();
+        let title = find_node(&tree, node).unwrap();
+        assert!(title.rect.width > 200.0, "{:?}", title.rect);
+    }
+
+    #[test]
+    fn flex_order_rearranges_items() {
+        let doc = crate::html::parse(
+            r#"<div style="display:flex;width:300px"><i id="a" style="width:50px;height:10px;order:2"></i><i id="b" style="width:50px;height:10px"></i><i id="c" style="width:50px;height:10px;order:-1"></i></div>"#,
+        );
+        let styles = crate::css::compute_styles(&doc);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 400.0, &font);
+        let x = |name: &str| {
+            let node = (0..doc.nodes.len()).find(|&i| doc.attr(i, "id") == Some(name)).unwrap();
+            find_node(&tree, node).unwrap().rect.x
+        };
+        assert!(x("c") < x("b") && x("b") < x("a"), "{} {} {}", x("c"), x("b"), x("a"));
     }
 
     #[test]

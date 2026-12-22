@@ -834,6 +834,8 @@ pub struct ComputedStyle {
     pub height_percent: Option<f32>,
     /// `z-index` (None = auto).
     pub z_index: Option<i32>,
+    /// Flex/grid `order`.
+    pub order: i32,
     /// Net translation from `transform` / `translate`:
     /// [x px, x fraction of own width, y px, y fraction of own height].
     pub translate: [f32; 4],
@@ -946,6 +948,7 @@ impl ComputedStyle {
             aspect_ratio: None,
             height_percent: None,
             z_index: None,
+            order: 0,
             translate: [0.0; 4],
             mask_size: BackgroundSize::Auto,
             mask_position: ObjectPosition {
