@@ -40,6 +40,28 @@ pub struct LayoutBox {
     pub children: Vec<LayoutBox>,
 }
 
+thread_local! {
+    /// Heights measured by trial layouts during the current layout pass,
+    /// keyed by node, available width and the forced width.
+    static MEASURE_CACHE: std::cell::RefCell<std::collections::HashMap<(NodeId, u32, u32), f32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+trait WidthKey {
+    fn width_key(&self) -> u32;
+}
+
+impl WidthKey for ComputedStyle {
+    fn width_key(&self) -> u32 {
+        match self.width {
+            Width::Auto => u32::MAX,
+            Width::Px(v) => v.to_bits(),
+            Width::Percent(f) => (f + 1000.0).to_bits(),
+            Width::Calc { px, fraction } => (px + fraction * 7919.0 + 2000.0).to_bits(),
+        }
+    }
+}
+
 struct Flow<'a> {
     doc: &'a Document,
     styles: &'a [ComputedStyle],
@@ -2236,6 +2258,51 @@ impl<'a> Flow<'a> {
         }
     }
 
+    /// Lay an item out on the side and return its border-box height, leaving
+    /// the flow's state untouched. Memoized per layout pass so nested column
+    /// containers do not measure their subtrees repeatedly.
+    fn measure_item_height(&mut self, child: NodeId, content_width: f32, forced: ComputedStyle) -> f32 {
+        let key = (child, content_width.to_bits(), forced.width_key());
+        if let Some(height) = MEASURE_CACHE.with(|cache| cache.borrow().get(&key).copied()) {
+            return height;
+        }
+        let height = self.measure_item_height_uncached(child, content_width, forced);
+        MEASURE_CACHE.with(|cache| cache.borrow_mut().insert(key, height));
+        height
+    }
+
+    fn measure_item_height_uncached(
+        &mut self,
+        child: NodeId,
+        content_width: f32,
+        forced: ComputedStyle,
+    ) -> f32 {
+        let saved = (
+            self.x,
+            self.y,
+            self.line_start,
+            self.right,
+            self.line_height,
+            self.pending_collapsible_space,
+            self.floats.clone(),
+            self.base_start,
+            self.base_right,
+        );
+        let item = self.flex_item_box(child, None, content_width, forced);
+        (
+            self.x,
+            self.y,
+            self.line_start,
+            self.right,
+            self.line_height,
+            self.pending_collapsible_space,
+            self.floats,
+            self.base_start,
+            self.base_right,
+        ) = saved;
+        item.rect.height.max(0.0)
+    }
+
     fn flex_item_box(
         &mut self,
         child: NodeId,
@@ -2637,6 +2704,7 @@ impl<'a> Flow<'a> {
             })
             .collect();
         let mut bases = Vec::new();
+        let mut min_mains: Vec<f32> = Vec::new();
         let mut outer_margins = Vec::new();
         for &child in &ids {
             let cs = self.style(child);
@@ -2645,7 +2713,42 @@ impl<'a> Flow<'a> {
             } else {
                 cs.margin[0].max(0.0) + cs.margin[2].max(0.0)
             };
-            let intrinsic = self.intrinsic_main(child, &cs, horizontal);
+            let measure_column = !horizontal && !self.is_img(child);
+            let intrinsic = if measure_column {
+                // A column item's content height depends on its width: measure
+                // it with the width it will get.
+                let mut probe = cs.clone();
+                probe.height = None;
+                probe.flex_basis = None;
+                if style.align_items == AlignItems::Stretch && matches!(cs.width, Width::Auto) {
+                    let cross = (content_width - cs.margin[1].max(0.0) - cs.margin[3].max(0.0)).max(0.0);
+                    probe.width = Width::Px(width_for_content_size(
+                        &cs,
+                        (cross - horizontal_decoration(&cs)).max(0.0),
+                    ));
+                }
+                self.measure_item_height(child, content_width, probe)
+            } else {
+                self.intrinsic_main(child, &cs, horizontal)
+            };
+            // Automatic minimum size of a column item: its content height
+            // (when overflow is visible), or its explicit min-height.
+            let auto_min = if !horizontal {
+                let explicit = cs.min_height.map(|m| {
+                    height_to_content_size(&cs, m)
+                        + cs.padding[0].max(0.0)
+                        + cs.padding[2].max(0.0)
+                        + cs.border_width[0].max(0.0)
+                        + cs.border_width[2].max(0.0)
+                });
+                let content = (measure_column
+                    && matches!(cs.overflow_y, crate::model::Overflow::Visible)
+                    && cs.height.is_none())
+                .then_some(intrinsic);
+                explicit.or(content).unwrap_or(0.0)
+            } else {
+                0.0
+            };
             let specified = if horizontal {
                 cs.flex_basis
                     .map(|basis| constrain_used_width(&cs, content_width, basis))
@@ -2672,6 +2775,7 @@ impl<'a> Flow<'a> {
                 })
                 .unwrap_or_else(|| safe_geometry(intrinsic));
             bases.push(base);
+            min_mains.push(auto_min);
             outer_margins.push(margin_main);
         }
         let total_base: f32 = bases
@@ -2683,7 +2787,23 @@ impl<'a> Flow<'a> {
         let main_size = if horizontal {
             main_size
         } else {
-            resolve_style_height(&style).unwrap_or(total_base)
+            // An auto-height column is as tall as its items' hypothetical
+            // sizes (floored at their minimums), within min/max-height.
+            let hypothetical: f32 = bases
+                .iter()
+                .zip(&min_mains)
+                .zip(&outer_margins)
+                .map(|((b, m), margin)| b.max(*m) + margin)
+                .sum::<f32>()
+                + gap * ids.len().saturating_sub(1) as f32;
+            let mut size = resolve_style_height(&style).unwrap_or(hypothetical);
+            if let Some(max) = style.max_height {
+                size = size.min(height_to_content_size(&style, max));
+            }
+            if let Some(min) = style.min_height {
+                size = size.max(height_to_content_size(&style, min));
+            }
+            size
         };
         let free = main_size - total_base;
         let grow_sum: f32 = ids.iter().map(|&c| self.style(c).flex_grow.max(0.0)).sum();
@@ -2705,6 +2825,37 @@ impl<'a> Flow<'a> {
             }
             if horizontal {
                 self.apply_flex_min_content(&ids, &bases, &mut sizes, free);
+            }
+        }
+        if !horizontal {
+            // Re-resolve with items frozen at their minimums (one pass of the
+            // spec's loop): those below the minimum take it, and the
+            // remaining free space goes to the other growable items.
+            let frozen: Vec<bool> = sizes.iter().zip(&min_mains).map(|(s, m)| s < m).collect();
+            if frozen.iter().any(|f| *f) {
+                let fixed: f32 = min_mains
+                    .iter()
+                    .zip(&frozen)
+                    .map(|(m, f)| if *f { *m } else { 0.0 })
+                    .sum::<f32>();
+                let flexible_base: f32 = bases.iter().zip(&frozen).filter(|(_, f)| !**f).map(|(b, _)| *b).sum();
+                let margins: f32 = outer_margins.iter().sum::<f32>() + gap * ids.len().saturating_sub(1) as f32;
+                let free = main_size - fixed - flexible_base - margins;
+                let grow: f32 = ids
+                    .iter()
+                    .zip(&frozen)
+                    .filter(|(_, f)| !**f)
+                    .map(|(&c, _)| self.style(c).flex_grow.max(0.0))
+                    .sum();
+                for i in 0..ids.len() {
+                    if frozen[i] {
+                        sizes[i] = min_mains[i];
+                    } else if free > 0.0 && grow > 0.0 {
+                        sizes[i] = bases[i] + free * self.style(ids[i]).flex_grow.max(0.0) / grow;
+                    } else {
+                        sizes[i] = sizes[i].max(min_mains[i]);
+                    }
+                }
             }
         }
         let used: f32 = sizes
@@ -5427,6 +5578,7 @@ pub fn layout_document_with_images(
     font: &FontBook,
     images: &ImageMap,
 ) -> LayoutBox {
+    MEASURE_CACHE.with(|cache| cache.borrow_mut().clear());
     let width = viewport_width.max(0.0);
     let page_margin = 0.0;
     let root_style = styles
