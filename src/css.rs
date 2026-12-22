@@ -2428,16 +2428,108 @@ fn parse_rule_list(
                         parse_rule_list(body, viewport_width, true, out);
                     }
                 } else if parent_matches && !prelude.starts_with('@') && !prelude.is_empty() {
-                    let declarations = parse_declarations(body);
-                    if !declarations.is_empty() {
-                        out.push((prelude.to_string(), declarations));
-                    }
+                    parse_style_rule_body(prelude, body, viewport_width, out, 0);
                 }
                 cursor = close + 1;
             }
             _ => break,
         }
     }
+}
+
+/// A style rule's body: its declarations plus any nested rules (CSS
+/// Nesting), which are flattened with `&` replaced by the parent selector.
+fn parse_style_rule_body(
+    selector: &str,
+    body: &str,
+    viewport_width: f32,
+    out: &mut Vec<(String, Vec<Declaration>)>,
+    depth: usize,
+) {
+    const MAX_NESTING_DEPTH: usize = 16;
+    if !body.contains('{') || depth >= MAX_NESTING_DEPTH {
+        let declarations = parse_declarations(body);
+        if !declarations.is_empty() {
+            out.push((selector.to_string(), declarations));
+        }
+        return;
+    }
+    let mut declarations_text = String::new();
+    let mut nested = Vec::new();
+    let mut cursor = 0;
+    let mut segment_start = 0;
+    while cursor < body.len() {
+        let Some((delimiter, kind)) = next_css_delimiter(body, cursor) else {
+            break;
+        };
+        match kind {
+            b';' => {
+                declarations_text.push_str(&body[segment_start..=delimiter]);
+                cursor = delimiter + 1;
+                segment_start = cursor;
+            }
+            b'{' => {
+                let Some(close) = matching_css_brace(body, delimiter) else {
+                    break;
+                };
+                let prelude = body[segment_start..delimiter].trim().to_string();
+                nested.push((prelude, &body[delimiter + 1..close]));
+                cursor = close + 1;
+                segment_start = cursor;
+            }
+            _ => {
+                cursor = delimiter + 1;
+            }
+        }
+    }
+    if segment_start < body.len() {
+        declarations_text.push_str(&body[segment_start..]);
+    }
+    let declarations = parse_declarations(&declarations_text);
+    if !declarations.is_empty() {
+        out.push((selector.to_string(), declarations));
+    }
+    for (prelude, nested_body) in nested {
+        let lower = prelude.to_ascii_lowercase();
+        if let Some(query) = lower.strip_prefix("@media") {
+            if media_query_list_matches(query.trim(), viewport_width) {
+                parse_style_rule_body(selector, nested_body, viewport_width, out, depth + 1);
+            }
+        } else if prelude.starts_with('@') {
+            if grouping_rule_applies(&prelude) {
+                parse_style_rule_body(selector, nested_body, viewport_width, out, depth + 1);
+            }
+        } else if let Some(combined) = nest_selector(selector, &prelude) {
+            parse_style_rule_body(&combined, nested_body, viewport_width, out, depth + 1);
+        }
+    }
+}
+
+/// Resolves a nested selector against its parent: `&` becomes the parent;
+/// a selector without `&` is a descendant (or uses its leading combinator).
+fn nest_selector(parent: &str, nested: &str) -> Option<String> {
+    const MAX_ALTERNATIVES: usize = 64;
+    let parents = split_top(parent, ',');
+    let children = split_top(nested, ',');
+    if parents.len() * children.len() > MAX_ALTERNATIVES {
+        return None;
+    }
+    let mut combined = Vec::new();
+    for child in &children {
+        let child = child.trim();
+        if child.is_empty() {
+            return None;
+        }
+        for parent in &parents {
+            let parent = parent.trim();
+            combined.push(if child.contains('&') {
+                child.replace('&', parent)
+            } else {
+                format!("{parent} {child}")
+            });
+        }
+    }
+    Some(combined.join(", "))
 }
 
 /// Whether a conditional/grouping at-rule's contents should be used.
@@ -10172,6 +10264,21 @@ mod grid_tests {
         assert_eq!(styles[id("light")].color, 0x800080);
         let host = doc.elements_by_tag("x-a")[0];
         assert_eq!(styles[host].display, Display::Block);
+    }
+
+    #[test]
+    fn nested_rules_are_flattened() {
+        let doc = crate::html::parse(
+            r#"<style>#n{color:#010101;& ul{margin:0;& li{color:#ff0000}}.x{color:#00ff00}&.on{padding:3px}@media (min-width:1px){border-top:2px solid red}>p{color:#0000ff}}</style><div id="n" class="on"><ul><li>a</li></ul><span class="x"></span><p></p></div>"#,
+        );
+        let styles = compute_styles(&doc);
+        let div = doc.elements_by_tag("div")[0];
+        assert_eq!(styles[div].color, 0x010101);
+        assert_eq!(styles[div].padding[0], 3.0);
+        assert_eq!(styles[div].border_width[0], 2.0);
+        assert_eq!(styles[doc.elements_by_tag("li")[0]].color, 0xff0000);
+        assert_eq!(styles[doc.elements_by_tag("span")[0]].color, 0x00ff00);
+        assert_eq!(styles[doc.elements_by_tag("p")[0]].color, 0x0000ff);
     }
 
     #[test]
