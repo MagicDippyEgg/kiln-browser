@@ -8,7 +8,7 @@
 
 use crate::model::{
     AlignContent, AlignItems, BackgroundLength, BackgroundSize, BorderStyle, BoxSizing,
-    ComputedStyle, CornerRadius, Display, VerticalAlign,
+    ComputedStyle, CornerRadius, Display, VerticalAlign, GridAutoRepeat,
     Document, FlexDirection, FlexWrap, FontFamily, FontStyle, GradientStop, GridAutoFlow,
     GridPlacement, GridTrackBreadth, InsetValue, JustifyContent, LineHeight, LinearGradient,
     Clear, Float, NodeId, NodeKind, ObjectFit, ObjectPosition, ObjectPositionValue, Overflow,
@@ -1290,17 +1290,26 @@ fn is_valid_declaration(name: &str, value: &str) -> bool {
         "justify-content" => parse_justify_content(value).is_some(),
         "align-items" | "justify-items" => parse_align_items(value).is_some(),
         "align-content" => parse_align_content(value).is_some(),
-        "grid-template-columns" | "grid-template-rows" => {
+        "grid-template-columns" => parse_grid_track_list_with_auto_repeat(value, 16.0).is_some(),
+        "grid-template-rows" => {
             parse_grid_track_list(value, 16.0).is_some()
         }
         "grid-auto-columns" | "grid-auto-rows" => parse_grid_track(value, 16.0).is_some(),
         "grid-template" => parse_grid_template_shorthand(value, 16.0).is_some(),
         "grid-template-areas" => parse_grid_template_areas(value).is_some(),
-        "grid-area" => parse_grid_area_name(value).is_some() || parse_grid_placement_shorthand(value).is_some(),
+        "grid-area" => {
+            parse_grid_area_name(value).is_some()
+                || (split_top(value, '/').len() <= 4
+                    && split_top(value, '/').iter().all(|part| {
+                        parse_grid_line_named(part, &GridLineNames::NONE, false).is_some()
+                    }))
+        }
         "grid-auto-flow" => parse_grid_auto_flow(value).is_some(),
-        "grid-column" | "grid-row" => parse_grid_placement_shorthand(value).is_some(),
+        "grid-column" | "grid-row" => {
+            parse_grid_placement_named(value, &GridLineNames::NONE).is_some()
+        }
         "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
-            parse_grid_line(value).is_some()
+            parse_grid_line_named(value, &GridLineNames::NONE, false).is_some()
         }
         "gap" => {
             let tokens = value.split_whitespace().collect::<Vec<_>>();
@@ -1560,19 +1569,19 @@ fn apply_winners(
     if let Some(x) = get(w, "grid-area") {
         if let Some(v) = parse_grid_area_name(x) {
             style.grid_area = v;
-        } else if let Some(v) = parse_grid_placement_shorthand(x) {
-            // `grid-area: row-start / column-start / ...` — use the row part.
-            style.grid_row = v;
         }
     }
     if let Some(x) = get(w, "grid-template-columns") {
-        if let Some(v) = parse_grid_track_list(x, style.font_size) {
+        if let Some((v, auto_repeat)) = parse_grid_track_list_with_auto_repeat(x, style.font_size) {
             style.grid_template_columns = v;
+            style.grid_auto_repeat = auto_repeat;
+            style.grid_column_line_names = grid_line_names(x);
         }
     }
     if let Some(x) = get(w, "grid-template-rows") {
         if let Some(v) = parse_grid_track_list(x, style.font_size) {
             style.grid_template_rows = v;
+            style.grid_row_line_names = grid_line_names(x);
         }
     }
     if let Some(x) = get(w, "grid-auto-columns") {
@@ -1590,13 +1599,45 @@ fn apply_winners(
             style.grid_auto_flow = v;
         }
     }
+    // Line names come from the parent grid container (plus the implicit
+    // `<area>-start` / `<area>-end` lines of its template areas).
+    let empty_names: Vec<(String, i32)> = Vec::new();
+    let empty_areas: Vec<Vec<String>> = Vec::new();
+    let (column_names, row_names, parent_areas) = match parent {
+        Some(p) => (&p.grid_column_line_names, &p.grid_row_line_names, &p.grid_template_areas),
+        None => (&empty_names, &empty_names, &empty_areas),
+    };
+    let column_lines = GridLineNames { names: column_names, areas: parent_areas, columns: true };
+    let row_lines = GridLineNames { names: row_names, areas: parent_areas, columns: false };
+    if let Some(x) = get(w, "grid-area").filter(|x| x.contains('/')) {
+        // row-start / column-start / row-end / column-end
+        let parts = split_top(x, '/');
+        if parts.len() <= 4 {
+            let row = match parts.get(2) {
+                Some(end) => format!("{} / {}", parts[0].trim(), end.trim()),
+                None => parts[0].trim().to_string(),
+            };
+            if let Some(v) = parse_grid_placement_named(&row, &row_lines) {
+                style.grid_row = v;
+            }
+            if let Some(start) = parts.get(1) {
+                let column = match parts.get(3) {
+                    Some(end) => format!("{} / {}", start.trim(), end.trim()),
+                    None => start.trim().to_string(),
+                };
+                if let Some(v) = parse_grid_placement_named(&column, &column_lines) {
+                    style.grid_column = v;
+                }
+            }
+        }
+    }
     if let Some(x) = get(w, "grid-column") {
-        if let Some(v) = parse_grid_placement_shorthand(x) {
+        if let Some(v) = parse_grid_placement_named(x, &column_lines) {
             style.grid_column = v;
         }
     }
     if let Some(x) = get(w, "grid-row") {
-        if let Some(v) = parse_grid_placement_shorthand(x) {
+        if let Some(v) = parse_grid_placement_named(x, &row_lines) {
             style.grid_row = v;
         }
     }
@@ -1607,7 +1648,9 @@ fn apply_winners(
         ("grid-row-end", &mut style.grid_row.end),
     ] {
         if let Some(x) = get(w, name) {
-            if let Some((line, span)) = parse_grid_line(x) {
+            let lines = if name.starts_with("grid-column") { &column_lines } else { &row_lines };
+            let end_side = name.ends_with("-end");
+            if let Some((line, span)) = parse_grid_line_named(x, lines, end_side) {
                 *dst = line;
                 if let Some(span) = span {
                     if name.starts_with("grid-column") {
@@ -5635,17 +5678,213 @@ fn parse_grid_auto_flow(value: &str) -> Option<GridAutoFlow> {
     }
 }
 
-fn parse_grid_line(value: &str) -> Option<(Option<i32>, Option<u32>)> {
+/// Named grid lines visible to an item: the container's explicit line
+/// names and its template areas.
+struct GridLineNames<'a> {
+    names: &'a [(String, i32)],
+    areas: &'a [Vec<String>],
+    columns: bool,
+}
+
+impl GridLineNames<'static> {
+    const NONE: GridLineNames<'static> = GridLineNames { names: &[], areas: &[], columns: true };
+}
+
+impl GridLineNames<'_> {
+    fn lookup(&self, name: &str, end_side: bool) -> Option<i32> {
+        let exact = |wanted: &str| {
+            self.names
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(wanted))
+                .map(|(_, line)| *line)
+        };
+        let suffixed = format!("{name}-{}", if end_side { "end" } else { "start" });
+        if let Some(line) = exact(&suffixed).or_else(|| exact(name)) {
+            return Some(line);
+        }
+        // Implicit lines around a named template area.
+        let mut found: Option<(usize, usize)> = None;
+        for (row, cells) in self.areas.iter().enumerate() {
+            for (column, cell) in cells.iter().enumerate() {
+                if cell == name {
+                    let index = if self.columns { column } else { row };
+                    found = Some(match found {
+                        Some((lo, hi)) => (lo.min(index), hi.max(index)),
+                        None => (index, index),
+                    });
+                }
+            }
+        }
+        found.map(|(lo, hi)| if end_side { hi as i32 + 2 } else { lo as i32 + 1 })
+    }
+}
+
+fn is_grid_ident(token: &str) -> bool {
+    !token.is_empty()
+        && token.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        && !token.starts_with(|c: char| c.is_ascii_digit())
+        && !matches!(token, "span" | "auto")
+}
+
+/// One grid line value: `auto`, `<n>` (negative counts from the end),
+/// `span <n>`, `<name>`, `<name> <n>`, or `span <name>` (treated as 1).
+fn parse_grid_line_named(
+    value: &str,
+    lines: &GridLineNames,
+    end_side: bool,
+) -> Option<(Option<i32>, Option<u32>)> {
     let token = value.trim().to_ascii_lowercase();
     if token == "auto" {
         return Some((None, None));
     }
-    if let Some(n) = token.strip_prefix("span ") {
-        let span = n.trim().parse::<u32>().ok()?;
-        return (span > 0).then_some((None, Some(span)));
+    let parts: Vec<&str> = token.split_whitespace().collect();
+    match parts.as_slice() {
+        ["span", n] | [n, "span"] => {
+            if let Ok(span) = n.parse::<u32>() {
+                return (span > 0).then_some((None, Some(span)));
+            }
+            is_grid_ident(n).then_some((None, Some(1)))
+        }
+        [n] => {
+            if let Ok(line) = n.parse::<i32>() {
+                return (line != 0).then_some((Some(line), None));
+            }
+            if !is_grid_ident(n) {
+                return None;
+            }
+            // An unknown name refers to an implicit line; treat it as auto.
+            Some((lines.lookup(n, end_side), None))
+        }
+        [a, b] => {
+            let (name, _) = if is_grid_ident(a) && b.parse::<i32>().is_ok() {
+                (a, b)
+            } else if is_grid_ident(b) && a.parse::<i32>().is_ok() {
+                (b, a)
+            } else {
+                return None;
+            };
+            Some((lines.lookup(name, end_side), None))
+        }
+        _ => None,
     }
-    let line = token.parse::<i32>().ok()?;
-    (line > 0).then_some((Some(line), None))
+}
+
+fn parse_grid_placement_named(value: &str, lines: &GridLineNames) -> Option<GridPlacement> {
+    let parts = split_top(value, '/');
+    if parts.len() > 2 || parts.iter().any(|x| x.trim().is_empty()) {
+        return None;
+    }
+    let first = parts[0].trim();
+    let (start, start_span) = parse_grid_line_named(first, lines, false)?;
+    let (end, end_span) = if parts.len() == 2 {
+        parse_grid_line_named(parts[1].trim(), lines, true)?
+    } else if is_grid_ident(&first.to_ascii_lowercase()) {
+        // `grid-column: name` spans name-start to name-end.
+        parse_grid_line_named(first, lines, true)?
+    } else {
+        (None, None)
+    };
+    Some(GridPlacement {
+        start,
+        end,
+        span: start_span.or(end_span).unwrap_or(1),
+    })
+}
+
+/// Collects `[name]` line names from a track list with their 1-based line
+/// numbers. Fixed `repeat()`s advance by their track count; auto repeats
+/// count once.
+fn grid_line_names(value: &str) -> Vec<(String, i32)> {
+    let mut names = Vec::new();
+    let mut line = 1i32;
+    let mut depth = 0usize;
+    let mut token = String::new();
+    let mut in_names = false;
+    let mut current_name = String::new();
+    let finish_token = |token: &mut String, line: &mut i32| {
+        let t = token.trim().to_ascii_lowercase();
+        if !t.is_empty() {
+            if let Some(inner) = t.strip_prefix("repeat(").and_then(|x| x.strip_suffix(')')) {
+                if let Some((count, list)) = inner.split_once(',') {
+                    let count = count.trim().parse::<i32>().unwrap_or(1).clamp(1, 64);
+                    let tracks = split_ws_top(&strip_grid_line_names(list)).len() as i32;
+                    *line += count * tracks.max(1);
+                }
+            } else {
+                *line += 1;
+            }
+        }
+        token.clear();
+    };
+    for c in value.chars() {
+        if in_names {
+            match c {
+                ']' => {
+                    if !current_name.is_empty() {
+                        names.push((std::mem::take(&mut current_name), line));
+                    }
+                    in_names = false;
+                }
+                c if c.is_whitespace() => {
+                    if !current_name.is_empty() {
+                        names.push((std::mem::take(&mut current_name), line));
+                    }
+                }
+                c => current_name.push(c.to_ascii_lowercase()),
+            }
+            continue;
+        }
+        match c {
+            '[' if depth == 0 => {
+                finish_token(&mut token, &mut line);
+                in_names = true;
+            }
+            '(' => {
+                depth += 1;
+                token.push(c);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                token.push(c);
+            }
+            c if c.is_whitespace() && depth == 0 => finish_token(&mut token, &mut line),
+            c => token.push(c),
+        }
+    }
+    names.truncate(256);
+    names
+}
+
+/// Like `parse_grid_track_list`, but also accepts one
+/// `repeat(auto-fill|auto-fit, <tracks>)`, returned separately.
+fn parse_grid_track_list_with_auto_repeat(
+    value: &str,
+    em: f32,
+) -> Option<(Vec<GridTrackBreadth>, Option<GridAutoRepeat>)> {
+    let stripped = strip_grid_line_names(value);
+    let mut tracks = Vec::new();
+    let mut auto_repeat = None;
+    for token in split_ws_top(&stripped) {
+        let lower = token.to_ascii_lowercase();
+        if let Some(inner) = lower.strip_prefix("repeat(").and_then(|x| x.strip_suffix(')')) {
+            if let Some((count, list)) = inner.split_once(',') {
+                let count = count.trim();
+                if count == "auto-fill" || count == "auto-fit" {
+                    if auto_repeat.is_some() {
+                        return None;
+                    }
+                    auto_repeat = Some(GridAutoRepeat {
+                        index: tracks.len(),
+                        tracks: parse_grid_track_list(list, em)?,
+                        fit: count == "auto-fit",
+                    });
+                    continue;
+                }
+            }
+        }
+        tracks.extend(parse_grid_track_list(token, em)?);
+    }
+    (!tracks.is_empty() || auto_repeat.is_some()).then_some((tracks, auto_repeat))
 }
 
 /// Parse `grid-template-areas` strings into rows of cell names. Every row must
@@ -5734,23 +5973,6 @@ fn parse_grid_area_name(value: &str) -> Option<Option<String>> {
     valid.then(|| Some(value.to_string()))
 }
 
-fn parse_grid_placement_shorthand(value: &str) -> Option<GridPlacement> {
-    let parts = split_top(value, '/');
-    if parts.len() > 2 || parts.iter().any(|x| x.trim().is_empty()) {
-        return None;
-    }
-    let (start, start_span) = parse_grid_line(parts[0].trim())?;
-    let (end, end_span) = if parts.len() == 2 {
-        parse_grid_line(parts[1].trim())?
-    } else {
-        (None, None)
-    };
-    Some(GridPlacement {
-        start,
-        end,
-        span: start_span.or(end_span).unwrap_or(1),
-    })
-}
 fn parse_flex_direction(s: &str) -> Option<FlexDirection> {
     match s.trim().to_ascii_lowercase().as_str() {
         "row" => Some(FlexDirection::Row),

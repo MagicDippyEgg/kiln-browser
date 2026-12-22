@@ -658,15 +658,26 @@ fn grid_named_area(areas: &[Vec<String>], name: &str) -> Option<(usize, usize, u
     found.map(|(r0, r1, c0, c1)| (r0, r1 - r0 + 1, c0, c1 - c0 + 1))
 }
 
-fn grid_axis_placement(placement: &GridPlacement) -> (Option<usize>, usize) {
+fn grid_axis_placement(placement: &GridPlacement, explicit_tracks: usize) -> (Option<usize>, usize) {
+    // Negative lines count back from the end of the explicit grid (-1 is
+    // the last line).
+    let resolve = |line: i32| -> Option<i32> {
+        if line > 0 {
+            Some(line)
+        } else if line < 0 {
+            Some((explicit_tracks as i32 + 2 + line).max(1))
+        } else {
+            None
+        }
+    };
     let explicit_start = placement
         .start
-        .filter(|line| *line > 0)
+        .and_then(resolve)
         .map(|line| (line as usize - 1).min(MAX_GRID_TRACKS - 1));
     let requested_span = (placement.span.max(1) as usize).min(MAX_GRID_TRACKS);
     let end = placement
         .end
-        .filter(|line| *line > 0)
+        .and_then(resolve)
         .map(|line| (line as usize - 1).min(MAX_GRID_TRACKS));
     let (start, span) = match (explicit_start, end) {
         (Some(start), Some(end)) => (
@@ -3098,6 +3109,7 @@ impl<'a> Flow<'a> {
                 - horizontal_decoration(&style),
         );
         let content_width = used_content_width(&style, available, available_content);
+        let mut style = style;
         let content_x =
             safe_geometry(node_x + style.border_width[3].max(0.0) + style.padding[3].max(0.0));
         let content_y =
@@ -3119,6 +3131,49 @@ impl<'a> Flow<'a> {
             })
             .collect();
 
+        // Expand repeat(auto-fill|auto-fit, ...) to as many repetitions as
+        // fit (auto-fit: no more than there are items to fill them).
+        if let Some(auto_repeat) = style.grid_auto_repeat.take() {
+            let track_floor = |track: &GridTrackBreadth| -> f32 {
+                match track {
+                    GridTrackBreadth::Fixed(px) => *px,
+                    GridTrackBreadth::Percent(fraction) => content_width * fraction,
+                    GridTrackBreadth::MinMax(min, max) => match (min.as_ref(), max.as_ref()) {
+                        (GridTrackBreadth::Fixed(px), _) => *px,
+                        (GridTrackBreadth::Percent(fraction), _) => content_width * fraction,
+                        (_, GridTrackBreadth::Fixed(px)) => *px,
+                        _ => 0.0,
+                    },
+                    _ => 0.0,
+                }
+            };
+            let fixed_other: f32 = style.grid_template_columns.iter().map(track_floor).sum();
+            let repeat_size: f32 = auto_repeat.tracks.iter().map(track_floor).sum();
+            let gaps_per_repeat = auto_repeat.tracks.len() as f32 * style.column_gap.max(0.0);
+            let other_gaps = style.grid_template_columns.len() as f32 * style.column_gap.max(0.0);
+            let room = (content_width - fixed_other - other_gaps + style.column_gap.max(0.0)).max(0.0);
+            let mut repetitions = if repeat_size + gaps_per_repeat > 0.0 {
+                (room / (repeat_size + gaps_per_repeat)).floor() as usize
+            } else {
+                1
+            };
+            repetitions = repetitions.clamp(1, (MAX_GRID_TRACKS / auto_repeat.tracks.len().max(1)).max(1));
+            if auto_repeat.fit {
+                let per = auto_repeat.tracks.len().max(1);
+                repetitions = repetitions.min(ids.len().div_ceil(per).max(1));
+            }
+            let mut expanded = style.grid_template_columns[..auto_repeat.index.min(style.grid_template_columns.len())].to_vec();
+            for _ in 0..repetitions {
+                expanded.extend(auto_repeat.tracks.iter().cloned());
+            }
+            expanded.extend(style.grid_template_columns[auto_repeat.index.min(style.grid_template_columns.len())..].iter().cloned());
+            style.grid_template_columns = expanded;
+        }
+        let explicit_columns = style
+            .grid_template_columns
+            .len()
+            .max(style.grid_template_areas.first().map_or(0, Vec::len));
+        let explicit_rows = style.grid_template_rows.len().max(style.grid_template_areas.len());
         let mut axis = Vec::with_capacity(ids.len());
         let mut column_count = style.grid_template_columns.len().clamp(1, MAX_GRID_TRACKS);
         let mut row_count = style.grid_template_rows.len().clamp(1, MAX_GRID_TRACKS);
@@ -3137,8 +3192,9 @@ impl<'a> Flow<'a> {
                 axis.push((Some(row), row_span, Some(column), column_span));
                 continue;
             }
-            let (column, column_span) = grid_axis_placement(&child_style.grid_column);
-            let (row, row_span) = grid_axis_placement(&child_style.grid_row);
+            let (column, column_span) =
+                grid_axis_placement(&child_style.grid_column, explicit_columns);
+            let (row, row_span) = grid_axis_placement(&child_style.grid_row, explicit_rows);
             if let Some(column) = column {
                 column_count =
                     column_count.max(column.saturating_add(column_span).min(MAX_GRID_TRACKS));
@@ -4570,6 +4626,43 @@ mod tests {
     }
 
     #[test]
+    fn grid_named_lines_negative_lines_and_auto_fill() {
+        let doc = crate::html::parse(
+            r#"<div style="width:600px">
+            <div style="display:grid;grid-template-columns:[full-start] 100px [content-start] 1fr [content-end] 100px [full-end]">
+              <p id="named" style="grid-column:content;margin:0">c</p>
+              <p id="wide" style="grid-column:1 / -1;margin:0">w</p>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(150px, 1fr))">
+              <p id="a" style="margin:0">a</p><p style="margin:0">b</p><p style="margin:0">c</p><p style="margin:0">d</p><p id="e" style="margin:0">e</p>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(100px, 1fr))">
+              <p id="fit" style="margin:0">only</p>
+            </div></div>"#,
+        );
+        let styles = crate::css::compute_styles(&doc);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 800.0, &font);
+        let element = |id: &str| {
+            (0..doc.nodes.len())
+                .find(|&node| doc.attr(node, "id") == Some(id))
+                .unwrap()
+        };
+        let named = find_node(&tree, element("named")).unwrap();
+        assert!((named.rect.width - 400.0).abs() < 0.5, "{:?}", named.rect);
+        let wide = find_node(&tree, element("wide")).unwrap();
+        assert!((wide.rect.width - 600.0).abs() < 0.5, "{:?}", wide.rect);
+        // 600px fits four 150px columns: the fifth item wraps to row two.
+        let a = find_node(&tree, element("a")).unwrap();
+        let e = find_node(&tree, element("e")).unwrap();
+        assert!((a.rect.width - 150.0).abs() < 0.5, "{:?}", a.rect);
+        assert!((e.rect.x - a.rect.x).abs() < 0.5 && e.rect.y > a.rect.y);
+        // auto-fit collapses to the one item, which takes the full width.
+        let fit = find_node(&tree, element("fit")).unwrap();
+        assert!((fit.rect.width - 600.0).abs() < 0.5, "{:?}", fit.rect);
+    }
+
+    #[test]
     fn tallest_wrapped_cell_sets_row_height() {
         let doc = crate::html::parse(
             "<table style='width:120px'><tr><td>this cell wraps across several lines</td><td>x</td></tr><tr><td>y</td><td>z</td></tr></table>",
@@ -5581,7 +5674,7 @@ mod tests {
             span: 1,
         };
         assert_eq!(
-            grid_axis_placement(&placement),
+            grid_axis_placement(&placement, 0),
             (Some(MAX_GRID_TRACKS - 1), 1)
         );
 

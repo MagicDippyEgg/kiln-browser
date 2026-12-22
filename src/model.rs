@@ -396,6 +396,13 @@ pub enum GridTrackBreadth {
     MinMax(Box<GridTrackBreadth>, Box<GridTrackBreadth>),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridAutoRepeat {
+    pub index: usize,
+    pub tracks: Vec<GridTrackBreadth>,
+    pub fit: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GridPlacement {
     pub start: Option<i32>,
@@ -775,6 +782,12 @@ pub struct ComputedStyle {
     pub align_content: AlignContent,
     pub grid_template_columns: Vec<GridTrackBreadth>,
     pub grid_template_rows: Vec<GridTrackBreadth>,
+    /// `repeat(auto-fill|auto-fit, ...)` in grid-template-columns: tracks
+    /// inserted at `index`, repeated as many times as fit.
+    pub grid_auto_repeat: Option<GridAutoRepeat>,
+    /// Named lines of grid-template-columns / -rows (name, 1-based line).
+    pub grid_column_line_names: Vec<(String, i32)>,
+    pub grid_row_line_names: Vec<(String, i32)>,
     /// Rows of `grid-template-areas` names ("." for an empty cell).
     pub grid_template_areas: Vec<Vec<String>>,
     /// The item's `grid-area` name, placed by the container's template areas.
@@ -888,6 +901,9 @@ impl ComputedStyle {
             align_content: AlignContent::Stretch,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_auto_repeat: None,
+            grid_column_line_names: Vec::new(),
+            grid_row_line_names: Vec::new(),
             grid_template_areas: Vec::new(),
             grid_area: None,
             grid_auto_columns: GridTrackBreadth::Auto,
