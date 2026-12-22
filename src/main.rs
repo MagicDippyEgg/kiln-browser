@@ -43,11 +43,11 @@ const SCRIPT_FETCH_TOTAL_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_PAGE_SCRIPT_FETCHES: usize = 12;
 const MAX_PAGE_BACKGROUND_IMAGES: usize = 96;
 const MAX_PAGE_INLINE_SVGS: usize = 200;
-const MAX_PAGE_IMAGES: usize = 32;
+const MAX_PAGE_IMAGES: usize = 128;
 const MAX_PAGE_STYLESHEETS: usize = 64;
 const MAX_PAGE_STYLESHEET_ATTEMPTS: usize = 96;
-const MAX_PARALLEL_SUBRESOURCE_FETCHES: usize = 4;
-const MAX_PAGE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PARALLEL_SUBRESOURCE_FETCHES: usize = 12;
+const MAX_PAGE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PAGE_DECODED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
 const MAX_CLIENT_NAVIGATIONS: usize = 8;
@@ -513,9 +513,18 @@ fn load_page_from_resource_once(
     if is_plain_text {
         source = format!("<pre>{}</pre>", escape_html(&source));
     }
+    let trace = std::env::var_os("KILN_TRACE").is_some();
+    let phase_start = std::time::Instant::now();
+    let mark = |name: &str| {
+        if trace {
+            eprintln!("[trace] {name}: {:.0} ms", phase_start.elapsed().as_secs_f64() * 1000.0);
+        }
+    };
     let mut document = html::parse(&source);
+    mark("parse");
     let initial_base_url = resolve_document_base_url(&document, &final_url);
     let sheets_loaded = load_external_stylesheets(&mut document, initial_base_url.as_str());
+    mark("stylesheets");
     let mut script_context = if matches!(initial_base_url.scheme(), "http" | "https") {
         let document_origin =
             Url::parse(&final_url).map_err(|error| format!("invalid document URL: {error}"))?;
@@ -598,10 +607,13 @@ fn load_page_from_resource_once(
     scripts.timeouts += load_dynamic.timeouts;
     let duckduckgo_search_results =
         source_has_duckduckgo_search_results || document_has_duckduckgo_search_results(&document);
+    mark("scripts");
     let base_url = resolve_document_base_url(&document, &final_url);
     let styles = css::compute_styles_for_viewport(&document, viewport_width);
+    mark("styles");
     let images =
         load_images_with_styles(&document, base_url.as_str(), viewport_width, Some(&styles));
+    mark("images");
     let title = document
         .elements_by_tag("title")
         .first()
@@ -610,6 +622,7 @@ fn load_page_from_resource_once(
         .unwrap_or_else(|| final_url.clone());
     let tree =
         layout::layout_document_with_images(&document, &styles, viewport_width, font, &images);
+    mark("layout");
     let images_loaded = images.values().filter(|image| image.is_some()).count();
     let images_failed = images.len().saturating_sub(images_loaded);
     let status = format!(
@@ -1023,30 +1036,37 @@ fn fetch_resource_with_origin_policy(
 }
 
 fn fetch_resources_bounded(jobs: &[(String, usize, bool)]) -> Vec<Result<LoadedResource, String>> {
-    let mut results = Vec::with_capacity(jobs.len());
-    for batch in jobs.chunks(MAX_PARALLEL_SUBRESOURCE_FETCHES) {
-        let batch_results = std::thread::scope(|scope| {
-            let handles = batch
-                .iter()
-                .map(|(url, limit, https_only)| {
-                    let url = url.clone();
-                    let limit = *limit;
-                    let https_only = *https_only;
-                    scope.spawn(move || fetch_resource_with_policy(&url, limit, https_only))
-                })
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err("subresource fetch worker panicked".to_string()))
-                })
-                .collect::<Vec<_>>()
-        });
-        results.extend(batch_results);
-    }
+    // A small worker pool pulling from a shared queue, so one slow request
+    // never holds up the others.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<Result<LoadedResource, String>>>> =
+        jobs.iter().map(|_| Mutex::new(None)).collect();
+    let workers = MAX_PARALLEL_SUBRESOURCE_FETCHES.min(jobs.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some((url, limit, https_only)) = jobs.get(index) else {
+                    break;
+                };
+                let result = fetch_resource_with_policy(url, *limit, *https_only);
+                if let Ok(mut slot) = results[index].lock() {
+                    *slot = Some(result);
+                }
+            });
+        }
+    });
     results
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Err("subresource fetch worker panicked".to_string()))
+        })
+        .collect()
 }
 
 fn fetch_form_resource(
@@ -1398,11 +1418,10 @@ fn load_images_with_styles(
         if page_remaining == 0 {
             break;
         }
-        let batch_size = (page_remaining / FETCH_LIMIT)
-            .max(1)
-            .min(MAX_PARALLEL_SUBRESOURCE_FETCHES)
-            .min(jobs.len() - next_job);
-        let limit = FETCH_LIMIT.min(page_remaining);
+        // Fetch a wide batch, each image limited to an equal share of the
+        // remaining page budget so the batch can never exceed it.
+        let batch_size = (MAX_PARALLEL_SUBRESOURCE_FETCHES * 4).min(jobs.len() - next_job);
+        let limit = FETCH_LIMIT.min(page_remaining / batch_size).max(1);
         let end_job = next_job + batch_size;
         let requests = jobs[next_job..end_job]
             .iter()
@@ -1521,7 +1540,7 @@ fn load_external_stylesheets(doc: &mut Document, base_url: &str) -> usize {
         jobs.push((link, url.to_string(), base.scheme() == "https"));
     }
     let mut loaded = 0;
-    for batch in jobs.chunks(MAX_PARALLEL_SUBRESOURCE_FETCHES) {
+    for batch in jobs.chunks(MAX_PAGE_STYLESHEETS) {
         let requests = batch
             .iter()
             .map(|(_, url, https_only)| (url.clone(), CSS_LIMIT, *https_only))
@@ -2596,8 +2615,9 @@ mod tests {
     }
 
     #[test]
-    fn image_page_cap_loads_32_unique_local_images_and_skips_the_33rd() {
-        let markup = (1..=33)
+    fn image_page_cap_loads_the_capped_number_of_unique_local_images_and_skips_the_rest() {
+        let total = MAX_PAGE_IMAGES + 1;
+        let markup = (1..=total)
             .map(|index| format!("<img src='assets/sample.png?image={index}' alt='image {index}'>"))
             .collect::<String>();
         let document = html::parse(&markup);
@@ -2610,8 +2630,8 @@ mod tests {
             .filter(|id| matches!(images.get(id), Some(Some(_))))
             .count();
 
-        assert_eq!(loaded, 32);
-        assert!(matches!(images.get(&image_ids[32]), Some(None)));
+        assert_eq!(loaded, MAX_PAGE_IMAGES);
+        assert!(matches!(images.get(&image_ids[MAX_PAGE_IMAGES]), Some(None)));
     }
 
     #[test]

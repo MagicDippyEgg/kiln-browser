@@ -174,6 +174,8 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
         0.0
     };
     collect_stylesheets(doc, doc.root, &mut order, &mut rules, viewport_width);
+    let index = RuleIndex::new(&rules);
+    let mut candidates: Vec<usize> = Vec::new();
     let mut out = vec![ComputedStyle::initial(); doc.nodes.len()];
     for id in 0..doc.nodes.len() {
         let parent = doc.nodes[id].parent;
@@ -189,7 +191,8 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
         let mut winners: std::collections::HashMap<String, Winner> =
             std::collections::HashMap::new();
         let element_scope = element_shadow_scope(doc, id);
-        for rule in &rules {
+        index.candidates(doc, id, &mut candidates);
+        for rule in candidates.iter().map(|&i| &rules[i]) {
             if rule.scope.is_some_and(|scope| scope != element_scope) {
                 continue;
             }
@@ -707,6 +710,96 @@ fn collect_stylesheets(
     }
     for &child in &node.children {
         collect_stylesheets(doc, child, order, rules, viewport_width);
+    }
+}
+
+/// Rules bucketed by the most selective key of their rightmost compound
+/// (id, then first class, then tag), so each element is matched only
+/// against rules that could apply to it.
+struct RuleIndex {
+    by_id: std::collections::HashMap<String, Vec<usize>>,
+    by_class: std::collections::HashMap<String, Vec<usize>>,
+    by_tag: std::collections::HashMap<String, Vec<usize>>,
+    by_attr: std::collections::HashMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+}
+
+/// Whether a compound can never match in a static render (it requires a
+/// dynamic state like `:hover`, or has an empty `:is()`).
+fn compound_never_matches(compound: &SimpleSelector) -> bool {
+    compound.pseudos.iter().any(|pseudo| match pseudo {
+        PseudoClass::Never => true,
+        PseudoClass::Is(list) => list.is_empty() || list.iter().all(compound_never_matches),
+        _ => false,
+    })
+}
+
+impl RuleIndex {
+    fn new(rules: &[Rule]) -> Self {
+        let mut index = Self {
+            by_id: Default::default(),
+            by_class: Default::default(),
+            by_tag: Default::default(),
+            by_attr: Default::default(),
+            universal: Vec::new(),
+        };
+        for (i, rule) in rules.iter().enumerate() {
+            if rule.selector.parts.iter().any(compound_never_matches) {
+                continue;
+            }
+            let Some(subject) = rule.selector.parts.last() else {
+                index.universal.push(i);
+                continue;
+            };
+            // Keys are lowercase: the matcher compares ids and classes
+            // ASCII case-insensitively.
+            if let Some(id) = &subject.id {
+                index.by_id.entry(id.to_ascii_lowercase()).or_default().push(i);
+            } else if let Some(class) = subject.classes.first() {
+                index.by_class.entry(class.to_ascii_lowercase()).or_default().push(i);
+            } else if let Some(tag) = &subject.tag {
+                index.by_tag.entry(tag.to_ascii_lowercase()).or_default().push(i);
+            } else if let Some(attr) = subject.attrs.first() {
+                index.by_attr.entry(attr.name.to_ascii_lowercase()).or_default().push(i);
+            } else {
+                index.universal.push(i);
+            }
+        }
+        index
+    }
+
+    /// Indices (ascending) of the rules that might match element `id`.
+    fn candidates(&self, doc: &Document, id: NodeId, out: &mut Vec<usize>) {
+        out.clear();
+        out.extend_from_slice(&self.universal);
+        if let Some(tag) = doc.tag_name(id) {
+            if let Some(list) = self.by_tag.get(&tag.to_ascii_lowercase()) {
+                out.extend_from_slice(list);
+            }
+        }
+        if let Some(element_id) = doc.attr(id, "id") {
+            if let Some(list) = self.by_id.get(&element_id.to_ascii_lowercase()) {
+                out.extend_from_slice(list);
+            }
+        }
+        if let Some(classes) = doc.attr(id, "class") {
+            for class in classes.split_whitespace() {
+                if let Some(list) = self.by_class.get(&class.to_ascii_lowercase()) {
+                    out.extend_from_slice(list);
+                }
+            }
+        }
+        if !self.by_attr.is_empty() {
+            if let Some(node) = doc.nodes.get(id) {
+                for (name, _) in &node.attrs {
+                    if let Some(list) = self.by_attr.get(&name.to_ascii_lowercase()) {
+                        out.extend_from_slice(list);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
     }
 }
 
@@ -3886,14 +3979,15 @@ fn matches_simple_with_scope(
     }) {
         return false;
     }
-    let classes = doc
-        .attr(id, "class")
-        .unwrap_or("")
-        .split_whitespace()
-        .map(|x| x.to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    if s.classes.iter().any(|x| !classes.contains(x)) {
-        return false;
+    if !s.classes.is_empty() {
+        let class_attr = doc.attr(id, "class").unwrap_or("");
+        if s.classes.iter().any(|wanted| {
+            !class_attr
+                .split_whitespace()
+                .any(|class| class.eq_ignore_ascii_case(wanted))
+        }) {
+            return false;
+        }
     }
     for selector in &s.attrs {
         let Some(actual) = doc.attr(id, &selector.name) else {
