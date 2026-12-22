@@ -232,6 +232,51 @@ fn apply_positions(
                             - node.rect.height
                     })
                 });
+            // Heights that depend on the containing block: `height: N%`, or
+            // auto height with both top and bottom set.
+            let vertical_margins = node.style.margin[0].max(0.0) + node.style.margin[2].max(0.0);
+            let stretched_height = node
+                .style
+                .height_percent
+                .map(|fraction| {
+                    let extras = if node.style.box_sizing == BoxSizing::BorderBox {
+                        0.0
+                    } else {
+                        node.style.padding[0].max(0.0)
+                            + node.style.padding[2].max(0.0)
+                            + node.style.border_width[0].max(0.0)
+                            + node.style.border_width[2].max(0.0)
+                    };
+                    block.height * fraction + extras
+                })
+                .or_else(|| match (top, bottom, node.style.height) {
+                    (Some(t), Some(b), None) => Some(block.height - t - b - vertical_margins),
+                    _ => None,
+                });
+            if let Some(height) = stretched_height.filter(|h| h.is_finite() && *h > 0.0) {
+                node.rect.height = safe_geometry(height);
+            }
+            // Replaced boxes (no laid-out children) also stretch between
+            // left and right insets.
+            if node.children.is_empty() && node.style.width == Width::Auto {
+                if let (Some(l), Some(r)) = (left, right) {
+                    let width = block.width
+                        - l
+                        - r
+                        - node.style.margin[1].max(0.0)
+                        - node.style.margin[3].max(0.0);
+                    if width.is_finite() && width > 0.0 {
+                        node.rect.width = safe_geometry(width);
+                    }
+                }
+            }
+            let target_y = if stretched_height.is_some() && top.is_none() {
+                bottom.map(|inset| {
+                    block.y + block.height - inset - node.style.margin[2].max(0.0) - node.rect.height
+                })
+            } else {
+                target_y
+            };
             let dx = target_x.map_or(0.0, |x| x - node.rect.x);
             let dy = target_y.map_or(0.0, |y| y - node.rect.y);
             if dx != 0.0 || dy != 0.0 {
@@ -3998,7 +4043,27 @@ impl<'a> Flow<'a> {
             .map(|area| area.bottom)
             .fold(local.y, f32::max);
         let content_height = (own_float_bottom - content_y).max(0.0);
-        let mut specified_height = resolve_style_height(&style).unwrap_or(content_height);
+        // aspect-ratio gives an auto height from the width (content that
+        // is taller still grows the box, as min-height:auto does).
+        let ratio_height = style.aspect_ratio.map(|ratio| {
+            let horizontal = style.padding[1].max(0.0)
+                + style.padding[3].max(0.0)
+                + style.border_width[1].max(0.0)
+                + style.border_width[3].max(0.0);
+            let vertical = style.padding[0].max(0.0)
+                + style.padding[2].max(0.0)
+                + style.border_width[0].max(0.0)
+                + style.border_width[2].max(0.0);
+            let height = if style.box_sizing == BoxSizing::BorderBox {
+                ((content_width + horizontal) / ratio - vertical).max(0.0)
+            } else {
+                content_width / ratio
+            };
+            safe_geometry(height).max(content_height)
+        });
+        let mut specified_height = resolve_style_height(&style)
+            .or(ratio_height)
+            .unwrap_or(content_height);
         if let Some(max_height) = style.max_height {
             specified_height = specified_height.min(height_to_content_size(&style, max_height));
         }

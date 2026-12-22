@@ -1035,6 +1035,21 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<(String, String)> {
     hints
 }
 
+/// `aspect-ratio`: `16 / 9`, `1.5`, or `auto 4/3` (the ratio is used).
+fn parse_aspect_ratio(value: &str) -> Option<f32> {
+    let value = value.trim().to_ascii_lowercase();
+    let value = value.strip_prefix("auto").unwrap_or(&value).trim();
+    let value = value.strip_suffix("auto").unwrap_or(value).trim();
+    if value.is_empty() {
+        return None;
+    }
+    let ratio = match value.split_once('/') {
+        Some((w, h)) => w.trim().parse::<f32>().ok()? / h.trim().parse::<f32>().ok()?,
+        None => value.parse::<f32>().ok()?,
+    };
+    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+}
+
 /// The shadow tree an element belongs to (0 for the document tree).
 fn element_shadow_scope(doc: &Document, id: NodeId) -> u32 {
     doc.attr(id, crate::html::SHADOW_SCOPE_ATTR)
@@ -1443,6 +1458,17 @@ fn apply_winners(
             "inherit" | "unset" => style.border_collapse = parent.is_some_and(|p| p.border_collapse),
             _ => {}
         }
+    }
+    if let Some(x) = get(w, "z-index") {
+        let x = x.trim();
+        style.z_index = if is_math_function(x) {
+            eval_math(x, style.font_size, 16.0).map(|v| v.px.round() as i32)
+        } else {
+            x.parse::<i32>().ok()
+        };
+    }
+    if let Some(x) = get(w, "aspect-ratio") {
+        style.aspect_ratio = parse_aspect_ratio(x);
     }
     if let Some(x) = get(w, "vertical-align") {
         style.vertical_align = match x.trim().to_ascii_lowercase().as_str() {
@@ -1860,6 +1886,12 @@ fn apply_winners(
     if let Some(x) = get(w, "height") {
         // Percentage heights need a definite containing-block height, which this
         // engine does not track, so they behave as `auto`.
+        style.height_percent = x
+            .trim()
+            .strip_suffix('%')
+            .and_then(|p| p.trim().parse::<f32>().ok())
+            .filter(|p| p.is_finite() && *p >= 0.0)
+            .map(|p| p / 100.0);
         style.height = if x.trim().ends_with('%') {
             None
         } else {

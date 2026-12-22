@@ -810,6 +810,13 @@ pub struct ComputedStyle {
     pub border_collapse: bool,
     /// Vertical alignment; Kiln uses it for table cells.
     pub vertical_align: VerticalAlign,
+    /// `aspect-ratio` as width / height, when set to a ratio.
+    pub aspect_ratio: Option<f32>,
+    /// `height: N%` as a fraction; resolved only where the containing
+    /// block's height is known (absolutely positioned boxes).
+    pub height_percent: Option<f32>,
+    /// `z-index` (None = auto).
+    pub z_index: Option<i32>,
     pub mask_size: BackgroundSize,
     pub mask_position: ObjectPosition,
     pub mask_repeat: (bool, bool),
@@ -913,6 +920,9 @@ impl ComputedStyle {
             border_spacing: 0.0,
             border_collapse: false,
             vertical_align: VerticalAlign::Baseline,
+            aspect_ratio: None,
+            height_percent: None,
+            z_index: None,
             mask_size: BackgroundSize::Auto,
             mask_position: ObjectPosition {
                 x: ObjectPositionValue::Percent(0.0),

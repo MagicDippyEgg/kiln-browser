@@ -1165,9 +1165,7 @@ fn paint_box_uncomposited(
                 );
             }
         }
-        for child in &node.children {
-            paint_box(child, frame, scroll_y, font, images, visible);
-        }
+        paint_children(node, frame, scroll_y, font, images, visible);
         return;
     }
     paint_border_with_radius(
@@ -1278,8 +1276,43 @@ fn paint_box_uncomposited(
             );
         }
     }
-    for child in &node.children {
-        paint_box(child, frame, scroll_y, font, images, child_clip);
+    paint_children(node, frame, scroll_y, font, images, child_clip);
+}
+
+/// Paints children in stacking order: negative z-index, then in-flow
+/// content, then positioned boxes (auto/0), then positive z-index. z-index
+/// applies to positioned boxes and to flex/grid items. Sorting is stable, so
+/// tree order breaks ties. (A simplified model of CSS stacking contexts.)
+fn paint_children(
+    node: &LayoutBox,
+    frame: &mut Frame,
+    scroll_y: f32,
+    font: &FontBook,
+    images: &ImageMap,
+    clip: Clip,
+) {
+    let item_container = matches!(
+        node.style.display,
+        Display::Flex | Display::Grid | Display::InlineGrid
+    );
+    let layer = |child: &LayoutBox| -> (i32, u8) {
+        let positioned = child.style.position != crate::model::Position::Static;
+        match child.style.z_index {
+            Some(z) if positioned || item_container => (z, 1),
+            _ if positioned => (0, 1),
+            _ => (0, 0),
+        }
+    };
+    if node.children.iter().all(|child| layer(child) == (0, 0)) {
+        for child in &node.children {
+            paint_box(child, frame, scroll_y, font, images, clip);
+        }
+        return;
+    }
+    let mut order: Vec<&LayoutBox> = node.children.iter().collect();
+    order.sort_by_key(|child| layer(child));
+    for child in order {
+        paint_box(child, frame, scroll_y, font, images, clip);
     }
 }
 
