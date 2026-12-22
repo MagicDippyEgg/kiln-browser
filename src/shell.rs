@@ -2760,7 +2760,7 @@ pub(crate) fn run_script(args: &[String], font: Font) -> Result<(), String> {
                 let text = tab
                     .page
                     .as_ref()
-                    .map(|p| p.document.text_content(p.document.root))
+                    .map(|p| p.document.rendered_text(p.document.root))
                     .unwrap_or_default();
                 if !text.contains(argument) {
                     return Err(format!("expected page text containing {argument:?}"));

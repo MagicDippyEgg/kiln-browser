@@ -958,7 +958,7 @@ impl<'a> Flow<'a> {
                     let label = if self.tag_is(id, "input") {
                         self.doc.attr(id, "value").unwrap_or("Button").to_string()
                     } else {
-                        self.doc.text_content(id).trim().to_string()
+                        self.doc.rendered_text(id).trim().to_string()
                     };
                     (label.chars().map(|c| self.advance(c, &style)).sum::<f32>() + 24.0).max(72.0)
                 }
@@ -1772,7 +1772,7 @@ impl<'a> Flow<'a> {
                 if self.tag_is(id, "input") {
                     self.doc.attr(id, "value").unwrap_or("Button").to_string()
                 } else {
-                    let content = self.doc.text_content(id);
+                    let content = self.doc.rendered_text(id);
                     if content.trim().is_empty() {
                         self.doc.attr(id, "value").unwrap_or("Button").to_string()
                     } else {
@@ -3289,7 +3289,7 @@ impl<'a> Flow<'a> {
                 && self.control_kind(placement.node).is_none()
                 && !self.is_img(placement.node)
             {
-                let text = self.doc.text_content(placement.node);
+                let text = self.doc.rendered_text(placement.node);
                 if !text.is_empty() {
                     let text_width = text
                         .chars()

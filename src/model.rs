@@ -325,6 +325,30 @@ impl Document {
             .collect()
     }
 
+    /// Text that renders: like `text_content`, but skipping the contents of
+    /// `<style>`, `<script>`, `<template>` and `<noscript>`.
+    pub fn rendered_text(&self, id: NodeId) -> String {
+        fn walk(doc: &Document, id: NodeId, out: &mut String, depth: usize) {
+            let Some(node) = doc.nodes.get(id) else { return };
+            match &node.kind {
+                NodeKind::Text(text) => out.push_str(text),
+                NodeKind::Element { tag }
+                    if ["style", "script", "template", "noscript"]
+                        .iter()
+                        .any(|t| tag.eq_ignore_ascii_case(t)) => {}
+                _ if depth > 256 => {}
+                _ => {
+                    for &child in &node.children {
+                        walk(doc, child, out, depth + 1);
+                    }
+                }
+            }
+        }
+        let mut out = String::new();
+        walk(self, id, &mut out, 0);
+        out
+    }
+
     pub fn text_content(&self, id: NodeId) -> String {
         fn walk(doc: &Document, id: NodeId, out: &mut String) {
             let Some(node) = doc.nodes.get(id) else {
