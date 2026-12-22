@@ -769,6 +769,9 @@ pub struct ComputedStyle {
     /// `clip: rect(...)` on a positioned element that leaves at most one
     /// pixel visible (the common "visually hidden" pattern).
     pub clipped_away: bool,
+    /// `display: contents`: the element generates no box; its children
+    /// are laid out as children of its parent. (`display` reads Inline.)
+    pub display_contents: bool,
     pub mask_size: BackgroundSize,
     pub mask_position: ObjectPosition,
     pub mask_repeat: (bool, bool),
@@ -868,6 +871,7 @@ impl ComputedStyle {
             background_repeat: (true, true),
             mask_image: None,
             clipped_away: false,
+            display_contents: false,
             mask_size: BackgroundSize::Auto,
             mask_position: ObjectPosition {
                 x: ObjectPositionValue::Percent(0.0),

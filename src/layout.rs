@@ -5570,6 +5570,45 @@ pub fn layout_document(
     layout_document_with_images(doc, styles, viewport_width, font, &ImageMap::new())
 }
 
+/// A copy of the document with every `display: contents` element replaced
+/// by its children (node ids, and so styles, are unchanged), or None when
+/// no element uses it.
+fn flatten_display_contents(doc: &Document, styles: &[ComputedStyle]) -> Option<Document> {
+    let is_contents = |id: NodeId| {
+        styles.get(id).is_some_and(|s| s.display_contents)
+            && matches!(doc.nodes.get(id).map(|n| &n.kind), Some(NodeKind::Element { .. }))
+    };
+    if !(0..doc.nodes.len()).any(is_contents) {
+        return None;
+    }
+    let mut flat = doc.clone();
+    // Children lists are rebuilt from the original tree, so nested contents
+    // elements splice recursively.
+    fn expanded(doc: &Document, id: NodeId, is_contents: &dyn Fn(NodeId) -> bool, out: &mut Vec<NodeId>, depth: usize) {
+        for &child in &doc.nodes[id].children {
+            if depth < 64 && is_contents(child) {
+                expanded(doc, child, is_contents, out, depth + 1);
+            } else {
+                out.push(child);
+            }
+        }
+    }
+    for id in 0..doc.nodes.len() {
+        if is_contents(id) {
+            continue;
+        }
+        if doc.nodes[id].children.iter().any(|&c| is_contents(c)) {
+            let mut children = Vec::new();
+            expanded(doc, id, &is_contents, &mut children, 0);
+            for &child in &children {
+                flat.nodes[child].parent = Some(id);
+            }
+            flat.nodes[id].children = children;
+        }
+    }
+    Some(flat)
+}
+
 /// Lay out a document, treating supported `<img>` nodes as atomic replaced boxes.
 pub fn layout_document_with_images(
     doc: &Document,
@@ -5579,6 +5618,8 @@ pub fn layout_document_with_images(
     images: &ImageMap,
 ) -> LayoutBox {
     MEASURE_CACHE.with(|cache| cache.borrow_mut().clear());
+    let flattened = flatten_display_contents(doc, styles);
+    let doc = flattened.as_ref().unwrap_or(doc);
     let width = viewport_width.max(0.0);
     let page_margin = 0.0;
     let root_style = styles

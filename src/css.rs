@@ -1086,6 +1086,7 @@ fn apply_winners(
     if let Some(x) = get(w, "display") {
         if let Some(v) = parse_display(x) {
             style.display = v;
+            style.display_contents = x.trim().eq_ignore_ascii_case("contents");
         }
     }
     if let Some(x) = get(w, "position") {
