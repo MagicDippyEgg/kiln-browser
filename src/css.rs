@@ -1406,7 +1406,7 @@ fn is_valid_declaration(name: &str, value: &str) -> bool {
             parse_grid_line_named(value, &GridLineNames::NONE, false).is_some()
         }
         "gap" => {
-            let tokens = value.split_whitespace().collect::<Vec<_>>();
+            let tokens = value.split_ws_top_iter().collect::<Vec<_>>();
             (1..=2).contains(&tokens.len())
                 && tokens.iter().all(|token| nonnegative_flex_length(token))
         }
@@ -1538,7 +1538,7 @@ fn apply_winners(
         };
     }
     if let Some(x) = get(w, "border-spacing") {
-        let first = x.split_whitespace().next().unwrap_or("");
+        let first = x.split_ws_top_iter().next().unwrap_or("");
         match first.to_ascii_lowercase().as_str() {
             "inherit" | "unset" => style.border_spacing = parent.map_or(0.0, |p| p.border_spacing),
             "initial" => style.border_spacing = 0.0,
@@ -1786,7 +1786,7 @@ fn apply_winners(
         }
     }
     if let Some(x) = get(w, "gap") {
-        let tokens: Vec<&str> = x.split_whitespace().collect();
+        let tokens: Vec<&str> = x.split_ws_top_iter().collect();
         if (1..=2).contains(&tokens.len()) {
             let values: Option<Vec<f32>> = tokens
                 .iter()
@@ -2224,7 +2224,7 @@ fn parse_margin_side(value: &str, base: f32) -> Option<Option<f32>> {
 }
 
 fn parse_box_values(value: &str, base: f32, allow_auto: bool) -> Option<Vec<Option<f32>>> {
-    let tokens = value.split_whitespace().collect::<Vec<_>>();
+    let tokens = value.split_ws_top_iter().collect::<Vec<_>>();
     if !(1..=4).contains(&tokens.len()) {
         return None;
     }
@@ -2244,7 +2244,7 @@ fn parse_box_values(value: &str, base: f32, allow_auto: bool) -> Option<Vec<Opti
 
 fn apply_box_value(x: &str, dst: &mut [f32; 4], base: f32) {
     let Some(a) = x
-        .split_whitespace()
+        .split_ws_top_iter()
         .map(|value| {
             parse_length(value, base, base).filter(|length| length.is_finite() && *length >= 0.0)
         })
@@ -2504,7 +2504,14 @@ fn next_css_delimiter(source: &str, start: usize) -> Option<(usize, u8)> {
             }
             continue;
         }
+        // An escape outside strings (Tailwind's `.w-\[2px\]`) makes the next
+        // character part of an identifier, not a bracket or brace.
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match byte {
+            b'\\' => escaped = true,
             b'\'' | b'"' => quote = byte,
             b'(' => parens += 1,
             b')' => parens = parens.saturating_sub(1),
@@ -2533,7 +2540,12 @@ fn matching_css_brace(source: &str, open: usize) -> Option<usize> {
             }
             continue;
         }
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match byte {
+            b'\\' => escaped = true,
             b'\'' | b'"' => quote = byte,
             b'{' => depth += 1,
             b'}' => {
@@ -3163,7 +3175,7 @@ fn parse_declarations(s: &str) -> Vec<Declaration> {
 
 fn expand_quad_values(value: &str) -> Option<[String; 4]> {
     let tokens = value
-        .split_whitespace()
+        .split_ws_top_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
     match tokens.as_slice() {
@@ -3190,7 +3202,7 @@ fn parse_border_shorthand(value: &str) -> Option<(String, String, String)> {
     let mut width = None;
     let mut line_style = None;
     let mut color = None;
-    for token in value.split_whitespace() {
+    for token in value.split_ws_top_iter() {
         if width.is_none() && valid_border_width_token(token) {
             width = Some(token.to_string());
         } else if line_style.is_none() && parse_border_style(token).is_some() {
@@ -3280,7 +3292,7 @@ fn parse_border_color(value: &str, current_color: u32) -> Option<u32> {
 }
 
 fn expand_box_shorthand(value: &str, name: &str) -> Option<[String; 4]> {
-    let tokens = value.split_whitespace().collect::<Vec<_>>();
+    let tokens = value.split_ws_top_iter().collect::<Vec<_>>();
     if !(1..=4).contains(&tokens.len()) {
         return None;
     }
@@ -3328,7 +3340,7 @@ fn parse_flex_shorthand(value: &str) -> Option<(String, String, String)> {
     let mut grow = None;
     let mut shrink = None;
     let mut basis = None;
-    for token in value.split_whitespace() {
+    for token in value.split_ws_top_iter() {
         if let Some(number) = parse_nonnegative_number(token) {
             if grow.is_none() {
                 grow = Some(token.to_string());
@@ -3588,6 +3600,99 @@ pub(crate) fn closest_element(doc: &Document, id: NodeId, source: &str) -> Optio
     None
 }
 
+/// Escaped characters in selectors become private-use placeholders while
+/// parsing, so `.md\:hidden` or `.w-\[2px\]` read as one class name.
+const SELECTOR_ESCAPE_BASE: u32 = 0xF0000;
+
+fn encode_selector_escapes(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\\') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            out.push(c);
+            continue;
+        }
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        // Hex escape: up to six hex digits, then one optional whitespace.
+        let mut hex = String::new();
+        while hex.len() < 6 && chars.peek().is_some_and(|d| d.is_ascii_hexdigit()) {
+            hex.push(chars.next().unwrap());
+        }
+        let decoded = if hex.is_empty() {
+            match chars.next() {
+                Some(n) => n,
+                None => break,
+            }
+        } else {
+            if chars.peek().is_some_and(|w| w.is_whitespace()) {
+                chars.next();
+            }
+            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{FFFD}')
+        };
+        let code = decoded as u32;
+        match char::from_u32(SELECTOR_ESCAPE_BASE + code).filter(|_| code < 0x10000) {
+            // Identifier characters need no protection.
+            _ if decoded.is_alphanumeric() || decoded == '-' || decoded == '_' => out.push(decoded),
+            Some(placeholder) => out.push(placeholder),
+            None => out.push(decoded),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn decode_selector_escapes(text: &mut String) {
+    if text.chars().any(|c| (c as u32) >= SELECTOR_ESCAPE_BASE && (c as u32) < SELECTOR_ESCAPE_BASE + 0x10000) {
+        *text = text
+            .chars()
+            .map(|c| {
+                let code = c as u32;
+                if (SELECTOR_ESCAPE_BASE..SELECTOR_ESCAPE_BASE + 0x10000).contains(&code) {
+                    char::from_u32(code - SELECTOR_ESCAPE_BASE).unwrap_or(c)
+                } else {
+                    c
+                }
+            })
+            .collect();
+    }
+}
+
+fn decode_simple_selector_escapes(simple: &mut SimpleSelector) {
+    if let Some(tag) = &mut simple.tag {
+        decode_selector_escapes(tag);
+    }
+    if let Some(id) = &mut simple.id {
+        decode_selector_escapes(id);
+    }
+    for class in &mut simple.classes {
+        decode_selector_escapes(class);
+    }
+    for attr in &mut simple.attrs {
+        decode_selector_escapes(&mut attr.name);
+        if let Some(value) = &mut attr.value {
+            decode_selector_escapes(value);
+        }
+    }
+}
+
 fn parse_selector_list(s: &str) -> Vec<Selector> {
     if s.len() > MAX_STYLESHEET_SELECTOR_BYTES {
         return Vec::new();
@@ -3602,7 +3707,8 @@ fn parse_selector_list(s: &str) -> Vec<Selector> {
         .collect()
 }
 fn parse_selector(s: &str) -> Option<Selector> {
-    let s = s.trim();
+    let encoded = encode_selector_escapes(s.trim());
+    let s: &str = &encoded;
     if s.is_empty() || s.len() > MAX_STYLESHEET_SELECTOR_BYTES {
         return None;
     }
@@ -3712,6 +3818,9 @@ fn parse_selector(s: &str) -> Option<Selector> {
     }
     if parts.iter().map(has_pseudo_count).sum::<usize>() > MAX_HAS_PSEUDOS_PER_SELECTOR {
         return None;
+    }
+    for part in &mut parts {
+        decode_simple_selector_escapes(part);
     }
     let mut specificity = (0, 0, 0);
     for p in &parts {
@@ -4218,7 +4327,7 @@ fn matching_bracket(s: &str, open: usize) -> Option<usize> {
 fn ident(s: &str) -> (String, usize) {
     let end = s
         .char_indices()
-        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_' || *c == '-' || !c.is_ascii())
         .map(|(index, character)| index + character.len_utf8())
         .last()
         .unwrap_or(0);
@@ -4585,7 +4694,7 @@ fn matches_simple_with_scope(
         let class_attr = doc.attr(id, "class").unwrap_or("");
         if s.classes.iter().any(|wanted| {
             !class_attr
-                .split_whitespace()
+                .split_ws_top_iter()
                 .any(|class| class.eq_ignore_ascii_case(wanted))
         }) {
             return false;
@@ -5534,7 +5643,7 @@ pub(crate) fn absolutize_css_urls(css: &str, base: &url::Url) -> String {
 }
 
 fn parse_object_position(s: &str, em: f32, rem: f32) -> Option<ObjectPosition> {
-    let values = s.split_whitespace().collect::<Vec<_>>();
+    let values = s.split_ws_top_iter().collect::<Vec<_>>();
     if !(1..=2).contains(&values.len()) {
         return None;
     }
@@ -5720,6 +5829,18 @@ fn parse_gradient_stop(value: &str, current_color: u32) -> Option<GradientStop> 
         _ => return None,
     };
     Some(GradientStop { color, position })
+}
+
+/// Whitespace splitting that keeps function arguments (`calc(a * b)`,
+/// `rgb(0 0 0)`) together.
+trait SplitWsTop {
+    fn split_ws_top_iter(&self) -> std::vec::IntoIter<&str>;
+}
+
+impl SplitWsTop for str {
+    fn split_ws_top_iter(&self) -> std::vec::IntoIter<&str> {
+        split_ws_top(self).into_iter()
+    }
 }
 
 fn split_ws_top(s: &str) -> Vec<&str> {
@@ -6066,7 +6187,7 @@ fn parse_grid_template_areas(value: &str) -> Option<Vec<Vec<String>>> {
         let after = &rest[open + 1..];
         let close = after.find(quote)?;
         let row: Vec<String> = after[..close]
-            .split_whitespace()
+            .split_ws_top_iter()
             .flat_map(|cell| {
                 // "..." is one null cell token, as is any run of dots.
                 if cell.chars().all(|c| c == '.') { vec![".".to_string()] } else { vec![cell.to_string()] }
@@ -6160,7 +6281,7 @@ fn parse_flex_flow(s: &str) -> Option<(String, String)> {
     let mut wrap = "nowrap";
     let mut saw_direction = false;
     let mut saw_wrap = false;
-    for token in s.split_whitespace() {
+    for token in s.split_ws_top_iter() {
         if parse_flex_direction(token).is_some() {
             if saw_direction {
                 return None;
@@ -6503,7 +6624,7 @@ fn expand_inset_shorthand(value: &str) -> Option<Vec<String>> {
     if matches!(lower.as_str(), "initial" | "inherit" | "unset") {
         return Some(vec![lower; 4]);
     }
-    let values = value.split_whitespace().collect::<Vec<_>>();
+    let values = value.split_ws_top_iter().collect::<Vec<_>>();
     if !(1..=4).contains(&values.len())
         || values
             .iter()
@@ -6891,14 +7012,14 @@ fn expand_border_radius_shorthand(value: &str) -> Option<[String; 4]> {
     }
     parse_border_radius(value, 16.0)?;
     let mut parts = value.split('/');
-    let horizontal_tokens = parts.next()?.split_whitespace().collect::<Vec<_>>();
+    let horizontal_tokens = parts.next()?.split_ws_top_iter().collect::<Vec<_>>();
     let vertical_text = parts.next().map(str::trim);
     if parts.next().is_some() {
         return None;
     }
     let horizontal = expand_radius_tokens(&horizontal_tokens)?;
     let vertical = match vertical_text {
-        Some(text) => expand_radius_tokens(&text.split_whitespace().collect::<Vec<_>>())?,
+        Some(text) => expand_radius_tokens(&text.split_ws_top_iter().collect::<Vec<_>>())?,
         None => horizontal,
     };
     Some(std::array::from_fn(|index| match vertical_text {
@@ -6933,7 +7054,7 @@ fn is_border_radius_property(name: &str) -> bool {
 }
 
 fn parse_radius_values(value: &str, em: f32) -> Option<Vec<RadiusValue>> {
-    let tokens = value.split_whitespace().collect::<Vec<_>>();
+    let tokens = value.split_ws_top_iter().collect::<Vec<_>>();
     if !(1..=4).contains(&tokens.len()) {
         return None;
     }
@@ -6989,7 +7110,7 @@ fn parse_overflow(value: &str) -> Option<Overflow> {
 }
 
 fn parse_overflow_shorthand(value: &str) -> Option<(String, String)> {
-    let tokens = value.split_whitespace().collect::<Vec<_>>();
+    let tokens = value.split_ws_top_iter().collect::<Vec<_>>();
     if !(1..=2).contains(&tokens.len())
         || tokens.iter().any(|token| parse_overflow(token).is_none())
     {
@@ -7087,7 +7208,7 @@ fn parse_function_color(value: &str) -> Option<u32> {
         (values[..3].to_vec(), values.get(3).copied())
     } else {
         let mut sections = body.split('/');
-        let components = sections.next()?.split_whitespace().collect::<Vec<_>>();
+        let components = sections.next()?.split_ws_top_iter().collect::<Vec<_>>();
         let alpha = sections.next().map(str::trim);
         if sections.next().is_some() || components.len() != 3 || alpha == Some("") {
             return None;
@@ -10051,6 +10172,23 @@ mod grid_tests {
         assert_eq!(styles[id("light")].color, 0x800080);
         let host = doc.elements_by_tag("x-a")[0];
         assert_eq!(styles[host].display, Display::Block);
+    }
+
+    #[test]
+    fn escaped_selectors_and_calc_shorthands_work() {
+        let doc = crate::html::parse(
+            r#"<style>:root{--s:4px}.w-\[20px\]{width:20px}.md\:flex{display:flex;gap:calc(var(--s) * 2);padding:calc(var(--s) * 3) 1px}.\31 0x{color:#ff0000}.after{color:#00ff00}</style><div class="w-[20px]"></div><div class="md:flex"></div><p class="10x"></p><p class="after"></p>"#,
+        );
+        let styles = compute_styles(&doc);
+        let divs = doc.elements_by_tag("div");
+        assert_eq!(styles[divs[0]].width, Width::Px(20.0));
+        assert_eq!(styles[divs[1]].display, Display::Flex);
+        assert_eq!(styles[divs[1]].column_gap, 8.0);
+        assert_eq!(styles[divs[1]].padding[0], 12.0);
+        let ps = doc.elements_by_tag("p");
+        assert_eq!(styles[ps[0]].color, 0xff0000);
+        // Rules after the escaped brackets still parse.
+        assert_eq!(styles[ps[1]].color, 0x00ff00);
     }
 
     #[test]
