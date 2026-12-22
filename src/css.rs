@@ -28,6 +28,10 @@ struct Rule {
     selector: Selector,
     declarations: Vec<Declaration>,
     order: usize,
+    /// `Some(n)`: only elements of tree n match (0 is the document, others
+    /// are shadow trees). `None`: unrestricted (UA rules, and shadow rules
+    /// rewritten from `:host` / `::slotted()` that target other trees).
+    scope: Option<u32>,
 }
 #[derive(Clone, Debug)]
 struct Selector {
@@ -136,6 +140,13 @@ enum PseudoClass {
     Where(Vec<SimpleSelector>),
     Has(Vec<RelativeSelector>),
     NestedHas,
+    /// Dynamic or unsupported-state pseudo-classes that never match in a
+    /// static render (`:hover`, `:active`, `:focus-within`, ...), so that
+    /// `:not(:hover)` holds and rules needing the state stay inactive.
+    Never,
+    /// State pseudo-classes that always hold for Kiln's rendering
+    /// (`:defined`: custom elements are treated as defined).
+    Always,
 }
 #[derive(Clone, Debug)]
 struct Winner {
@@ -177,7 +188,11 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
         let mut style = inherited_style(inherited.as_ref());
         let mut winners: std::collections::HashMap<String, Winner> =
             std::collections::HashMap::new();
+        let element_scope = element_shadow_scope(doc, id);
         for rule in &rules {
+            if rule.scope.is_some_and(|scope| scope != element_scope) {
+                continue;
+            }
             if matches_selector(doc, id, &rule.selector) {
                 for d in &rule.declarations {
                     consider(
@@ -670,20 +685,95 @@ fn collect_stylesheets(
             .iter()
             .map(|&child| doc.text_content(child))
             .collect::<String>();
+        let style_scope = element_shadow_scope(doc, id);
         for (selector, declarations) in parse_stylesheet(&text, viewport_width) {
-            for sel in parse_selector_list(&selector) {
-                rules.push(Rule {
-                    selector: sel,
-                    declarations: declarations.clone(),
-                    order: *order,
-                });
-                *order += 1;
+            for piece in split_top(&selector, ',') {
+                let (text, scope) = if style_scope == 0 {
+                    (piece, Some(0))
+                } else {
+                    scope_shadow_selector(&piece, style_scope)
+                };
+                for sel in parse_selector_list(&text) {
+                    rules.push(Rule {
+                        selector: sel,
+                        declarations: declarations.clone(),
+                        order: *order,
+                        scope,
+                    });
+                    *order += 1;
+                }
             }
         }
     }
     for &child in &node.children {
         collect_stylesheets(doc, child, order, rules, viewport_width);
     }
+}
+
+/// The shadow tree an element belongs to (0 for the document tree).
+fn element_shadow_scope(doc: &Document, id: NodeId) -> u32 {
+    doc.attr(id, crate::html::SHADOW_SCOPE_ATTR)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Rewrite a selector from shadow tree `scope`'s stylesheet. `:host` and
+/// `::slotted()` become attribute selectors on the host / slotted elements
+/// (and the rule may then match outside the tree); other selectors are
+/// confined to the tree.
+fn scope_shadow_selector(selector: &str, scope: u32) -> (String, Option<u32>) {
+    let mut text = selector.trim().to_string();
+    let mut crosses = false;
+    let host_attr = format!("[{}=\"{scope}\"]", crate::html::SHADOW_HOST_ATTR);
+    let slotted_attr = format!("[{}=\"{scope}\"]", crate::html::SHADOW_SLOTTED_ATTR);
+    for prefix in [":host-context(", ":host("] {
+        while let Some(start) = text.find(prefix) {
+            let inner_start = start + prefix.len();
+            let Some(close) = matching_paren(&text, inner_start - 1) else { break };
+            let inner = text[inner_start..close].to_string();
+            let replacement = if prefix == ":host(" {
+                format!("{host_attr}{inner}")
+            } else {
+                host_attr.clone()
+            };
+            text.replace_range(start..close + 1, &replacement);
+            crosses = true;
+        }
+    }
+    if text.contains(":host") {
+        text = text.replace(":host", &host_attr);
+        crosses = true;
+    }
+    while let Some(start) = text.find("::slotted(") {
+        let inner_start = start + "::slotted(".len();
+        let Some(close) = matching_paren(&text, inner_start - 1) else { break };
+        let inner = text[inner_start..close].trim().to_string();
+        // Drop the compound the pseudo-element hangs off (usually `slot`).
+        let compound_start = text[..start]
+            .rfind(|c: char| c.is_whitespace() || c == '>' || c == '+' || c == '~')
+            .map_or(0, |i| i + 1);
+        let inner = if inner == "*" { String::new() } else { inner };
+        text.replace_range(compound_start..close + 1, &format!("{inner}{slotted_attr}"));
+        crosses = true;
+    }
+    (text, if crosses { None } else { Some(scope) })
+}
+
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices().skip_while(|(i, _)| *i < open) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn inherited_style(parent: Option<&ComputedStyle>) -> ComputedStyle {
@@ -1670,6 +1760,7 @@ fn ua_rules() -> Vec<Rule> {
                 selector: ss,
                 declarations: parse_declarations(d),
                 order: o,
+                scope: None,
             });
             o += 1;
         }
@@ -1725,6 +1816,12 @@ fn parse_rule_list(
                     if parent_matches && media_query_list_matches(query, viewport_width) {
                         parse_rule_list(body, viewport_width, true, out);
                     }
+                } else if grouping_rule_applies(prelude) {
+                    // @layer / @supports / @container / @scope: keep their rules.
+                    // Layer ordering is approximated by source order.
+                    if parent_matches {
+                        parse_rule_list(body, viewport_width, true, out);
+                    }
                 } else if parent_matches && !prelude.starts_with('@') && !prelude.is_empty() {
                     let declarations = parse_declarations(body);
                     if !declarations.is_empty() {
@@ -1735,6 +1832,54 @@ fn parse_rule_list(
             }
             _ => break,
         }
+    }
+}
+
+/// Whether a conditional/grouping at-rule's contents should be used.
+fn grouping_rule_applies(prelude: &str) -> bool {
+    let lower = prelude.to_ascii_lowercase();
+    if lower.starts_with("@layer") || lower.starts_with("@container") || lower.starts_with("@scope") {
+        return true;
+    }
+    if let Some(condition) = lower.strip_prefix("@supports") {
+        return supports_condition_holds(condition.trim());
+    }
+    false
+}
+
+/// A small `@supports` evaluator: negations of features Kiln lacks are true,
+/// selector() tests and declarations Kiln understands are true.
+fn supports_condition_holds(condition: &str) -> bool {
+    let condition = condition.trim();
+    if let Some(rest) = condition.strip_prefix("not") {
+        return !supports_condition_holds(rest);
+    }
+    if condition.contains(" or ") {
+        return condition.split(" or ").any(supports_condition_holds);
+    }
+    if condition.contains(" and ") {
+        return condition.split(" and ").all(supports_condition_holds);
+    }
+    let inner = condition.trim_start_matches('(').trim_end_matches(')').trim();
+    if inner.starts_with("selector(") {
+        return true;
+    }
+    match inner.split_once(':') {
+        Some((property, value)) => {
+            let property = property.trim();
+            let value = value.trim();
+            // Features Kiln cannot render: report them unsupported so sites
+            // use their fallbacks.
+            !matches!(
+                property,
+                "backdrop-filter" | "-webkit-backdrop-filter" | "container-type" | "anchor-name"
+                    | "position-anchor" | "view-transition-name" | "text-wrap"
+            ) && !(property == "display" && (value == "contents" || value == "subgrid"))
+                && !value.starts_with("color-mix(")
+                && !value.starts_with("oklch(")
+                && !value.starts_with("lab(")
+        }
+        None => true,
     }
 }
 
@@ -3218,6 +3363,16 @@ fn parse_simple_depth(s: &str, pseudo_depth: usize, inside_has: bool) -> Option<
                     "root" if argument.is_none() => PseudoClass::Root,
                     "scope" if argument.is_none() => PseudoClass::Scope,
                     "focus" if argument.is_none() => PseudoClass::Focus,
+                    "hover" | "active" | "focus-within" | "focus-visible" | "visited"
+                    | "target" | "target-within" | "popover-open" | "modal" | "fullscreen"
+                    | "autofill" | "-webkit-autofill" | "placeholder-shown" | "playing"
+                    | "paused" | "open" | "user-invalid" | "user-valid" | "indeterminate"
+                    | "read-only" | "local-link" | "picture-in-picture"
+                        if argument.is_none() =>
+                    {
+                        PseudoClass::Never
+                    }
+                    "defined" | "read-write" if argument.is_none() => PseudoClass::Always,
                     "first-child" if argument.is_none() => PseudoClass::FirstChild,
                     "last-child" if argument.is_none() => PseudoClass::LastChild,
                     "only-child" if argument.is_none() => PseudoClass::OnlyChild,
@@ -3248,11 +3403,24 @@ fn parse_simple_depth(s: &str, pseudo_depth: usize, inside_has: bool) -> Option<
                         if argument.is_empty() {
                             return None;
                         }
-                        PseudoClass::Not(Box::new(parse_simple_depth(
-                            argument,
-                            pseudo_depth + 1,
-                            inside_has,
-                        )?))
+                        if split_top(argument, ',').len() > 1 {
+                            // :not(a, b) is :not(:is(a, b)).
+                            let list: Vec<SimpleSelector> = split_top(argument, ',')
+                                .iter()
+                                .map(|part| parse_simple_depth(part.trim(), pseudo_depth + 1, inside_has))
+                                .collect::<Option<_>>()?;
+                            PseudoClass::Not(Box::new(SimpleSelector {
+                                pseudos: vec![PseudoClass::Is(list)],
+                                universal: true,
+                                ..SimpleSelector::default()
+                            }))
+                        } else {
+                            PseudoClass::Not(Box::new(parse_simple_depth(
+                                argument,
+                                pseudo_depth + 1,
+                                inside_has,
+                            )?))
+                        }
                     }
                     "is" => PseudoClass::Is(parse_forgiving_compound_selector_list(
                         argument?,
@@ -4001,6 +4169,8 @@ fn matches_pseudo(doc: &Document, id: NodeId, pseudo: &PseudoClass, scope_root: 
         PseudoClass::Root => doc.nodes.get(id).and_then(|node| node.parent) == Some(doc.root),
         PseudoClass::Scope => id == scope_root,
         PseudoClass::Focus => doc.focused_element == Some(id),
+        PseudoClass::Never => false,
+        PseudoClass::Always => true,
         PseudoClass::Link | PseudoClass::AnyLink => {
             matches!(doc.tag_name(id), Some("a" | "area")) && doc.attr(id, "href").is_some()
         }
@@ -5304,7 +5474,11 @@ fn parse_font_size(value: &str, parent: Option<&ComputedStyle>) -> Option<f32> {
         _ => {
             let has_supported_unit = ["px", "em", "rem", "%"]
                 .iter()
-                .any(|unit| value.ends_with(unit));
+                .any(|unit| value.ends_with(unit))
+                || is_math_function(&value)
+                || extra_unit_px(&value, parent_size, 16.0).is_some()
+                || value.ends_with("vw")
+                || value.ends_with("vh");
             let is_unitless_zero = value.parse::<f32>().is_ok_and(|number| number == 0.0);
             if !has_supported_unit && !is_unitless_zero {
                 return None;
@@ -5345,7 +5519,8 @@ fn parse_text_indent(
         let percent = value.trim().parse::<f32>().ok()? / 100.0;
         return percent.is_finite().then_some(TextIndent::Percent(percent));
     }
-    let has_supported_unit = ["px", "em", "rem"].iter().any(|unit| value.ends_with(unit));
+    let has_supported_unit = ["px", "em", "rem"].iter().any(|unit| value.ends_with(unit))
+        || is_math_function(&value);
     let is_unitless_zero = value.parse::<f32>().is_ok_and(|number| number == 0.0);
     if !has_supported_unit && !is_unitless_zero {
         return None;
@@ -5404,7 +5579,25 @@ fn parse_inset_value(value: &str, em: f32) -> Option<InsetValue> {
             .is_finite()
             .then_some(InsetValue::Percent(fraction));
     }
-    let has_length_unit = value.ends_with("px") || value.ends_with("em") || value.ends_with("rem");
+    if is_math_function(&value) {
+        let math = eval_math(&value, em, 16.0)?;
+        if !math.finite() {
+            return None;
+        }
+        return Some(if math.fraction == 0.0 {
+            InsetValue::Length(math.px)
+        } else if math.px == 0.0 {
+            InsetValue::Percent(math.fraction)
+        } else {
+            InsetValue::Calc { px: math.px, fraction: math.fraction }
+        });
+    }
+    let has_length_unit = value.ends_with("px")
+        || value.ends_with("em")
+        || value.ends_with("rem")
+        || value.ends_with("vw")
+        || value.ends_with("vh")
+        || extra_unit_px(&value, em, 16.0).is_some();
     if !has_length_unit && value.parse::<f32>().ok()? != 0.0 {
         return None;
     }
@@ -5436,6 +5629,244 @@ fn expand_inset_shorthand(value: &str) -> Option<Vec<String>> {
     Some(expanded.into_iter().map(str::to_owned).collect())
 }
 
+/// The value of a CSS math expression: `px + fraction * basis`, or a plain
+/// number when `number` is set (for `*` and `/` operands).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MathValue {
+    px: f32,
+    fraction: f32,
+    number: bool,
+}
+
+impl MathValue {
+    fn finite(self) -> bool {
+        self.px.is_finite() && self.fraction.is_finite()
+    }
+    fn num(n: f32) -> Self {
+        Self { px: n, fraction: 0.0, number: true }
+    }
+    /// Collapse to px for comparisons (min/max/clamp); percentages are
+    /// estimated against the viewport width.
+    fn estimate(self) -> f32 {
+        self.px + self.fraction * viewport_size().0
+    }
+}
+
+fn is_math_function(value: &str) -> bool {
+    ["calc(", "min(", "max(", "clamp(", "-webkit-calc("]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+        && value.ends_with(')')
+}
+
+/// Lengths in units beyond px/em/rem/%/vw/vh.
+fn extra_unit_px(value: &str, em: f32, rem: f32) -> Option<f32> {
+    let (w, h) = viewport_size();
+    // Longest suffixes first so `vmin` is not read as `in`, `rem` not as `em`.
+    const UNITS: [&str; 17] = [
+        "vmin", "vmax", "dvh", "svh", "lvh", "dvw", "svw", "lvw", "rex", "rch", "ch", "ex",
+        "pt", "pc", "cm", "mm", "in",
+    ];
+    for unit in UNITS {
+        if let Some(number) = value.strip_suffix(unit) {
+            let n = number.trim().parse::<f32>().ok()?;
+            let factor = match unit {
+                "vmin" => w.min(h) / 100.0,
+                "vmax" => w.max(h) / 100.0,
+                "dvh" | "svh" | "lvh" => h / 100.0,
+                "dvw" | "svw" | "lvw" => w / 100.0,
+                "ch" | "ex" => em * 0.5,
+                "rch" | "rex" => rem * 0.5,
+                "pt" => 4.0 / 3.0,
+                "pc" => 16.0,
+                "cm" => 96.0 / 2.54,
+                "mm" => 96.0 / 25.4,
+                "in" => 96.0,
+                _ => return None,
+            };
+            return Some(n * factor);
+        }
+    }
+    None
+}
+
+/// Evaluate `calc()`, `min()`, `max()` and `clamp()` (nested freely).
+fn eval_math(source: &str, em: f32, rem: f32) -> Option<MathValue> {
+    struct Parser<'a> {
+        s: &'a [u8],
+        i: usize,
+        em: f32,
+        rem: f32,
+        depth: usize,
+    }
+    impl Parser<'_> {
+        fn ws(&mut self) {
+            while self.s.get(self.i).is_some_and(|c| c.is_ascii_whitespace()) {
+                self.i += 1;
+            }
+        }
+        fn eat(&mut self, c: u8) -> bool {
+            self.ws();
+            if self.s.get(self.i) == Some(&c) {
+                self.i += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn expr(&mut self) -> Option<MathValue> {
+            let mut value = self.term()?;
+            loop {
+                self.ws();
+                match self.s.get(self.i) {
+                    Some(b'+') | Some(b'-') => {
+                        let minus = self.s[self.i] == b'-';
+                        self.i += 1;
+                        let rhs = self.term()?;
+                        if value.number != rhs.number {
+                            return None;
+                        }
+                        let sign = if minus { -1.0 } else { 1.0 };
+                        value.px += sign * rhs.px;
+                        value.fraction += sign * rhs.fraction;
+                    }
+                    _ => return Some(value),
+                }
+            }
+        }
+        fn term(&mut self) -> Option<MathValue> {
+            let mut value = self.factor()?;
+            loop {
+                self.ws();
+                match self.s.get(self.i) {
+                    Some(b'*') => {
+                        self.i += 1;
+                        let rhs = self.factor()?;
+                        value = match (value.number, rhs.number) {
+                            (_, true) => MathValue { px: value.px * rhs.px, fraction: value.fraction * rhs.px, ..value },
+                            (true, false) => MathValue { px: rhs.px * value.px, fraction: rhs.fraction * value.px, number: false },
+                            _ => return None,
+                        };
+                    }
+                    Some(b'/') => {
+                        self.i += 1;
+                        let rhs = self.factor()?;
+                        if !rhs.number || rhs.px == 0.0 {
+                            return None;
+                        }
+                        value.px /= rhs.px;
+                        value.fraction /= rhs.px;
+                    }
+                    _ => return Some(value),
+                }
+            }
+        }
+        fn args(&mut self) -> Option<Vec<MathValue>> {
+            let mut values = vec![self.expr()?];
+            while self.eat(b',') {
+                values.push(self.expr()?);
+            }
+            self.eat(b')').then_some(values)
+        }
+        fn factor(&mut self) -> Option<MathValue> {
+            self.depth += 1;
+            if self.depth > 32 {
+                return None;
+            }
+            self.ws();
+            let rest = std::str::from_utf8(&self.s[self.i..]).ok()?;
+            let result = if self.eat(b'(') {
+                let value = self.expr()?;
+                self.eat(b')').then_some(value)
+            } else if let Some(name) = ["-webkit-calc(", "calc(", "min(", "max(", "clamp("]
+                .into_iter()
+                .find(|name| rest.starts_with(name))
+            {
+                self.i += name.len();
+                let args = self.args()?;
+                let mixed_kinds = args.iter().any(|a| a.number != args[0].number);
+                if mixed_kinds {
+                    return None;
+                }
+                let pick = |values: &[MathValue], want_max: bool| {
+                    let exact = values.iter().all(|v| v.fraction == 0.0) || values.iter().all(|v| v.px == 0.0);
+                    let key = |v: &MathValue| if exact && v.px == 0.0 { v.fraction } else { v.estimate() };
+                    let best = values.iter().copied().reduce(|a, b| {
+                        if (key(&b) > key(&a)) == want_max { b } else { a }
+                    });
+                    best
+                };
+                match name.trim_end_matches('(') {
+                    "calc" | "-webkit-calc" if args.len() == 1 => Some(args[0]),
+                    "min" => pick(&args, false),
+                    "max" => pick(&args, true),
+                    "clamp" if args.len() == 3 => {
+                        let preferred = pick(&[args[1], args[2]], false)?;
+                        pick(&[args[0], preferred], true)
+                    }
+                    _ => None,
+                }
+            } else if rest.starts_with("var(") || rest.starts_with("env(") {
+                None
+            } else {
+                // A number with an optional unit or %.
+                let start = self.i;
+                let bytes = self.s;
+                let mut end = start;
+                if matches!(bytes.get(end), Some(b'+') | Some(b'-')) {
+                    end += 1;
+                }
+                while bytes.get(end).is_some_and(|c| c.is_ascii_digit() || *c == b'.') {
+                    end += 1;
+                }
+                if matches!(bytes.get(end), Some(b'e') | Some(b'E'))
+                    && bytes.get(end + 1).is_some_and(|c| c.is_ascii_digit() || *c == b'-' || *c == b'+')
+                {
+                    end += 2;
+                    while bytes.get(end).is_some_and(|c| c.is_ascii_digit()) {
+                        end += 1;
+                    }
+                }
+                let number: f32 = std::str::from_utf8(&bytes[start..end]).ok()?.parse().ok()?;
+                let unit_start = end;
+                while bytes.get(end).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'%') {
+                    end += 1;
+                }
+                self.i = end;
+                let unit = std::str::from_utf8(&bytes[unit_start..end]).ok()?;
+                let (w, h) = viewport_size();
+                Some(match unit {
+                    "" => MathValue::num(number),
+                    "%" => MathValue { px: 0.0, fraction: number / 100.0, number: false },
+                    "px" => MathValue { px: number, fraction: 0.0, number: false },
+                    "em" => MathValue { px: number * self.em, fraction: 0.0, number: false },
+                    "rem" => MathValue { px: number * self.rem, fraction: 0.0, number: false },
+                    "vw" => MathValue { px: number * w / 100.0, fraction: 0.0, number: false },
+                    "vh" => MathValue { px: number * h / 100.0, fraction: 0.0, number: false },
+                    other => MathValue {
+                        px: extra_unit_px(&format!("{number}{other}"), self.em, self.rem)?,
+                        fraction: 0.0,
+                        number: false,
+                    },
+                })
+            };
+            self.depth -= 1;
+            result
+        }
+    }
+    let mut parser = Parser { s: source.trim().as_bytes(), i: 0, em, rem, depth: 0 };
+    let value = parser.factor()?;
+    parser.ws();
+    if parser.i != parser.s.len() {
+        return None;
+    }
+    // A bare number is only a length when it is zero.
+    if value.number {
+        return (value.px == 0.0).then_some(MathValue { number: false, ..value });
+    }
+    Some(value)
+}
+
 /// Viewport size used to resolve `vw`/`vh` lengths, kept current by the shell.
 pub(crate) static VIEWPORT_SIZE: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((1280.0, 733.0));
 
@@ -5453,6 +5884,15 @@ fn parse_length(s: &str, em: f32, rem: f32) -> Option<f32> {
     let x = s.trim().to_ascii_lowercase();
     if x == "auto" || x == "none" {
         return None;
+    }
+    if is_math_function(&x) {
+        // Percentages here are relative to the font size (the convention of
+        // this parser's callers that accept them).
+        let value = eval_math(&x, em, rem)?;
+        return value.finite().then(|| value.px + value.fraction * em);
+    }
+    if let Some(px) = extra_unit_px(&x, em, rem) {
+        return Some(px);
     }
     if let Some(v) = x.strip_suffix("vh") {
         return v.trim().parse::<f32>().ok().map(|n| n * viewport_size().1 / 100.0);
@@ -5479,6 +5919,31 @@ fn parse_width(s: &str, em: f32) -> Option<Width> {
     let x = s.trim().to_ascii_lowercase();
     if x == "auto" {
         return Some(Width::Auto);
+    }
+    if is_math_function(&x) {
+        let value = eval_math(&x, em, 16.0)?;
+        if !value.finite() {
+            return None;
+        }
+        return if value.fraction == 0.0 {
+            Width::px(value.px.max(0.0))
+        } else if value.px == 0.0 {
+            Width::percent(value.fraction.max(0.0))
+        } else {
+            Some(Width::Calc { px: value.px, fraction: value.fraction })
+        };
+    }
+    let viewport_unit = |suffix: &str, basis: f32| {
+        x.strip_suffix(suffix)
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map(|n| n * basis / 100.0)
+    };
+    let (vw, vh) = viewport_size();
+    if let Some(px) = extra_unit_px(&x, em, 16.0)
+        .or_else(|| viewport_unit("vw", vw))
+        .or_else(|| viewport_unit("vh", vh))
+    {
+        return Width::px(px);
     }
     if let Some(value) = x.strip_suffix('%') {
         let fraction = value.trim().parse::<f32>().ok()? / 100.0;
@@ -6446,7 +6911,7 @@ mod tests {
     #[test]
     fn invalid_important_values_do_not_hide_valid_declarations_or_shorthands() {
         let doc = crate::html::parse(
-            r#"<style>#target{box-sizing:content-box!important;width:80px!important;color:#123456!important;padding:4px!important;margin-left:12px!important;border-width:3px!important;border-style:solid!important;flex-basis:20px!important;line-height:20px!important}#target{box-sizing:padding-box!important;width:calc(100% - 1px)!important;color:invalidcolor!important;padding:1px bogus!important;margin-left:calc(2px)!important;border-width:2px invalid!important;border-style:dotted!important;flex-basis:-10px!important;line-height:-1px!important}</style><div id="target"></div>"#,
+            r#"<style>#target{box-sizing:content-box!important;width:80px!important;color:#123456!important;padding:4px!important;margin-left:12px!important;border-width:3px!important;border-style:solid!important;flex-basis:20px!important;line-height:20px!important}#target{box-sizing:padding-box!important;width:calc(100% - )!important;color:invalidcolor!important;padding:1px bogus!important;margin-left:calc(2px +)!important;border-width:2px invalid!important;border-style:dotted!important;flex-basis:-10px!important;line-height:-1px!important}</style><div id="target"></div>"#,
         );
         let target = doc.elements_by_tag("div")[0];
         let style = &compute_styles(&doc)[target];
@@ -6553,7 +7018,7 @@ mod tests {
             TextIndent::Length(20.0)
         );
         assert_eq!(parse_text_indent("1", 16.0, None), None);
-        assert_eq!(parse_text_indent("calc(1em + 2px)", 16.0, None), None);
+        assert_eq!(parse_text_indent("calc(1em + 2px)", 16.0, None).is_some(), true);
     }
 
     #[test]
@@ -6967,7 +7432,8 @@ mod tests {
         assert!(!matches(plain, ":link"));
         assert!(matches(plain, "a:not(:link)"));
         assert!(!matches(div, ":any-link"));
-        assert!(parse_selector(":visited").is_none());
+        // :visited parses but never matches (Kiln keeps no history styling).
+        assert!(!matches(linked, "a:visited"));
         assert!(parse_selector(":link()").is_none());
     }
 
@@ -7308,9 +7774,11 @@ mod tests {
             &parse_selector(r#"p:not([data-label="other)"])"#).unwrap()
         ));
 
+        // Selectors Level 4 allows a list inside :not().
+        let listed = parse_selector("p:not(.a, .b)").unwrap();
+        assert!(matches_selector(&doc, quoted, &listed));
         for selector in [
             "p:not()",
-            "p:not(.a, .b)",
             "p:not(.a > .b)",
             "p:not(::before)",
             "p:not(:nth-of-type(2 of .x))",
@@ -7713,7 +8181,9 @@ mod tests {
         let styles = compute_styles(&d);
         assert_eq!(styles[children[0]].color, 0x0000ff);
         assert_eq!(styles[children[1]].color, 0x000000);
-        assert!(parse_selector("a:hover").is_none());
+        // Dynamic pseudo-classes parse but never match in a static render.
+        assert!(parse_selector("a:hover").is_some());
+        assert!(matches_selector(&d, children[0], &parse_selector("a:not(:hover)").unwrap()));
         assert!(parse_selector("a:nth-child(2n+)").is_none());
         assert!(parse_selector("a:first-child(").is_none());
         d.nodes[children[0]]
@@ -8310,7 +8780,7 @@ mod tests {
             assert!((font_size(id) - expected).abs() < 0.001, "{id}");
         }
         assert_eq!(parse_font_size("12", None), None);
-        assert_eq!(parse_font_size("calc(1em + 2px)", None), None);
+        assert_eq!(parse_font_size("calc(1em + 2px)", None), Some(18.0));
         assert_eq!(parse_font_size("initial", None), Some(16.0));
     }
 
@@ -8675,6 +9145,36 @@ mod grid_tests {
         assert_eq!(s.grid_column.end, None);
         assert_eq!(s.grid_auto_flow, GridAutoFlow::Row);
         assert_eq!(s.grid_auto_rows, GridTrackBreadth::Auto);
+    }
+
+    #[test]
+    fn shadow_styles_stay_in_their_tree_and_host_slotted_rewrite() {
+        let doc = crate::html::parse(
+            r#"<style>p{color:green}</style><x-a><template shadowrootmode="open"><style>:host{display:block;color:blue} p{color:red} ::slotted(span){color:purple}</style><p id="inner">in</p><slot></slot></template><span id="light">x</span></x-a><p id="outer">out</p>"#,
+        );
+        let styles = compute_styles(&doc);
+        let id = |name: &str| (0..doc.nodes.len()).find(|&n| doc.attr(n, "id") == Some(name)).unwrap();
+        assert_eq!(styles[id("outer")].color, 0x008000, "shadow p rule must not leak");
+        assert_eq!(styles[id("inner")].color, 0xff0000, "document p rule must not reach in");
+        assert_eq!(styles[id("light")].color, 0x800080);
+        let host = doc.elements_by_tag("x-a")[0];
+        assert_eq!(styles[host].display, Display::Block);
+    }
+
+    #[test]
+    fn math_functions_evaluate_lengths_and_mixed_percentages() {
+        let v = eval_math("calc(100% - 2 * 10px)", 16.0, 16.0).unwrap();
+        assert_eq!((v.px, v.fraction), (-20.0, 1.0));
+        assert_eq!(eval_math("min(10px, 2em)", 16.0, 16.0).unwrap().px, 10.0);
+        assert_eq!(eval_math("max(10px, 2em)", 16.0, 16.0).unwrap().px, 32.0);
+        assert_eq!(eval_math("clamp(1rem, 0.5px * 4, 3rem)", 16.0, 16.0).unwrap().px, 16.0);
+        assert_eq!(eval_math("calc((1px + 2px) / 3)", 16.0, 16.0).unwrap().px, 1.0);
+        assert!(eval_math("calc(1px + 2)", 16.0, 16.0).is_none());
+        assert!(eval_math("calc(1px / 0)", 16.0, 16.0).is_none());
+        assert_eq!(parse_width("calc(50% - 10px)", 16.0), Some(Width::Calc { px: -10.0, fraction: 0.5 }));
+        assert_eq!(parse_width("calc(20px + 1em)", 16.0), Some(Width::Px(36.0)));
+        assert_eq!(parse_length("calc(1em + 2px)", 16.0, 16.0), Some(18.0));
+        assert_eq!(parse_length("12pt", 16.0, 16.0), Some(16.0));
     }
 
     #[test]

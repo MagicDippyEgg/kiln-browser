@@ -37,22 +37,28 @@ fn set_viewport_width(width: usize) {
     VIEWPORT_WIDTH.store(width.max(1) as u32, std::sync::atomic::Ordering::Relaxed);
 }
 const FETCH_LIMIT: usize = 8 * 1024 * 1024;
-const CSS_LIMIT: usize = 1024 * 1024;
+const CSS_LIMIT: usize = 4 * 1024 * 1024;
 const SCRIPT_FETCH_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 const SCRIPT_FETCH_TOTAL_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_PAGE_SCRIPT_FETCHES: usize = 12;
 const MAX_PAGE_BACKGROUND_IMAGES: usize = 96;
 const MAX_PAGE_INLINE_SVGS: usize = 200;
 const MAX_PAGE_IMAGES: usize = 32;
-const MAX_PAGE_STYLESHEETS: usize = 6;
-const MAX_PAGE_STYLESHEET_ATTEMPTS: usize = 24;
+const MAX_PAGE_STYLESHEETS: usize = 64;
+const MAX_PAGE_STYLESHEET_ATTEMPTS: usize = 96;
 const MAX_PARALLEL_SUBRESOURCE_FETCHES: usize = 4;
 const MAX_PAGE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PAGE_DECODED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
 const MAX_CLIENT_NAVIGATIONS: usize = 8;
 const MAX_IDLE_HTTP_CONNECTIONS: usize = 16;
-pub(crate) const USER_AGENT: &str = "KilnBrowser/0.1 (new HTML/CSS renderer prototype)";
+/// Standard browser UA format (as every engine uses) so servers do not
+/// reject Kiln outright, with a trailing product token that identifies it.
+pub(crate) const USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0 KilnBrowser/0.1";
+const ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/svg+xml,*/*;q=0.8";
+const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 const MAX_USER_INPUT_BYTES: usize = 4096;
 
 #[derive(Debug)]
@@ -937,7 +943,9 @@ fn fetch_resource_with_origin_policy(
     let agent = shared_http_agent();
     let mut redirect_count = 0;
     loop {
-        let mut request = agent.get(current.as_str()).set("User-Agent", USER_AGENT);
+        let mut request = agent.get(current.as_str()).set("User-Agent", USER_AGENT)
+            .set("Accept", ACCEPT)
+            .set("Accept-Language", ACCEPT_LANGUAGE);
         if current.host_str().is_some_and(|host| {
             host.eq_ignore_ascii_case("duckduckgo.com")
                 || host.to_ascii_lowercase().ends_with(".duckduckgo.com")
@@ -1070,6 +1078,8 @@ fn fetch_form_resource(
             let mut request = agent
                 .post(current.as_str())
                 .set("User-Agent", USER_AGENT)
+            .set("Accept", ACCEPT)
+            .set("Accept-Language", ACCEPT_LANGUAGE)
                 .set(
                     "Content-Type",
                     "application/x-www-form-urlencoded; charset=utf-8",
@@ -1083,7 +1093,9 @@ fn fetch_form_resource(
                 Err(error) => return Err(format!("form request failed: {error}")),
             }
         } else {
-            let mut request = agent.get(current.as_str()).set("User-Agent", USER_AGENT);
+            let mut request = agent.get(current.as_str()).set("User-Agent", USER_AGENT)
+            .set("Accept", ACCEPT)
+            .set("Accept-Language", ACCEPT_LANGUAGE);
             if let Some(cookie_header) = cookies::request_header(&current) {
                 request = request.set("Cookie", &cookie_header);
             }

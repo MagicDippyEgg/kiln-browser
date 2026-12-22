@@ -501,6 +501,8 @@ pub enum InsetValue {
     Length(f32),
     /// A fraction of the containing block's corresponding physical axis.
     Percent(f32),
+    /// `calc()` mixing both: `px + fraction * reference`.
+    Calc { px: f32, fraction: f32 },
 }
 
 /// The deliberately small subset of CSS width values supported by layout.
@@ -510,9 +512,16 @@ pub enum Width {
     Px(f32),
     /// A finite, non-negative fraction (for example, `50%` is `0.5`).
     Percent(f32),
+    /// `calc()` mixing both: `px + fraction * containing width`.
+    Calc { px: f32, fraction: f32 },
 }
 
 impl Width {
+    /// Whether the value depends on the containing block's width.
+    pub fn is_relative(self) -> bool {
+        matches!(self, Self::Percent(_) | Self::Calc { .. })
+    }
+
     pub fn px(value: f32) -> Option<Self> {
         value
             .is_finite()

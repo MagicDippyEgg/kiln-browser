@@ -118,6 +118,7 @@ fn resolve_inset(value: InsetValue, reference: f32) -> Option<f32> {
         InsetValue::Auto => None,
         InsetValue::Length(length) => Some(safe_coordinate(length)),
         InsetValue::Percent(fraction) => Some(safe_coordinate(reference * fraction)),
+        InsetValue::Calc { px, fraction } => Some(safe_coordinate(px + reference * fraction)),
     }
 }
 
@@ -247,6 +248,7 @@ fn resolve_width(width: Width, available: f32) -> Option<f32> {
         Width::Auto => None,
         Width::Px(value) => Some(safe_geometry(value)),
         Width::Percent(fraction) => Some(safe_geometry(available * safe_geometry(fraction))),
+        Width::Calc { px, fraction } => Some(safe_geometry((px + available * fraction).max(0.0))),
     }
 }
 
@@ -899,7 +901,7 @@ impl<'a> Flow<'a> {
             Some(NodeKind::Element { .. }) => {}
             _ => return 0.0,
         }
-        if let Some(width) = resolve_width(style.width, 0.0).filter(|_| !matches!(style.width, Width::Percent(_))) {
+        if let Some(width) = resolve_width(style.width, 0.0).filter(|_| !style.width.is_relative()) {
             return if style.box_sizing == BoxSizing::BorderBox {
                 width
             } else {
@@ -2171,7 +2173,7 @@ impl<'a> Flow<'a> {
                         continue;
                     }
                     if let Some(width) = resolve_width(node_style.width, 0.0)
-                        .filter(|_| !matches!(node_style.width, Width::Percent(_)))
+                        .filter(|_| !node_style.width.is_relative())
                     {
                         best = best.max(width);
                         continue;

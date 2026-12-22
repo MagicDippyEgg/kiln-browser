@@ -200,7 +200,105 @@ pub fn parse(input: &str) -> Document {
             stack.pop();
         }
     }
+    attach_declarative_shadow_roots(&mut doc);
     doc
+}
+
+/// Attribute marking an element as part of shadow tree N.
+pub const SHADOW_SCOPE_ATTR: &str = "data-kiln-scope";
+/// Attribute marking an element as the host of shadow tree N.
+pub const SHADOW_HOST_ATTR: &str = "data-kiln-host";
+/// Attribute marking a light-DOM element slotted into shadow tree N.
+pub const SHADOW_SLOTTED_ATTR: &str = "data-kiln-slotted";
+
+/// Declarative shadow DOM: a `<template shadowrootmode>` becomes its parent's
+/// shadow tree. Kiln renders the flattened tree: the host's children are
+/// replaced by the shadow content, with light children distributed into
+/// `<slot>`s (unassigned ones are not rendered). Shadow elements are tagged
+/// with a scope id so the cascade can keep shadow styles inside their tree.
+fn attach_declarative_shadow_roots(doc: &mut Document) {
+    let templates: Vec<NodeId> = (0..doc.nodes.len())
+        .filter(|&id| {
+            doc.tag_name(id).is_some_and(|t| t.eq_ignore_ascii_case("template"))
+                && doc
+                    .attr(id, "shadowrootmode")
+                    .or_else(|| doc.attr(id, "shadowroot"))
+                    .is_some_and(|m| m.eq_ignore_ascii_case("open") || m.eq_ignore_ascii_case("closed"))
+        })
+        .collect();
+    // Innermost first, so an outer tree carries already-flattened hosts.
+    for (index, &template) in templates.iter().enumerate().rev() {
+        let Some(host) = doc.nodes[template].parent else { continue };
+        if doc.attr(host, SHADOW_HOST_ATTR).is_some() {
+            continue; // only the first shadow root of a host is used
+        }
+        let scope = (index + 1).to_string();
+        let shadow_children = std::mem::take(&mut doc.nodes[template].children);
+        let light_children: Vec<NodeId> = doc.nodes[host]
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| c != template)
+            .collect();
+        doc.nodes[template].parent = None;
+        doc.nodes[host].attrs.push((SHADOW_HOST_ATTR.into(), scope.clone()));
+
+        // Tag shadow elements (those not already in an inner tree).
+        let mut stack = shadow_children.clone();
+        let mut slots = Vec::new();
+        while let Some(id) = stack.pop() {
+            if !matches!(doc.nodes[id].kind, NodeKind::Element { .. }) {
+                continue;
+            }
+            if doc.attr(id, SHADOW_SCOPE_ATTR).is_some() {
+                continue;
+            }
+            doc.nodes[id].attrs.push((SHADOW_SCOPE_ATTR.into(), scope.clone()));
+            if doc.tag_name(id).is_some_and(|t| t.eq_ignore_ascii_case("slot")) {
+                slots.push(id);
+            }
+            stack.extend(doc.nodes[id].children.iter().copied());
+        }
+
+        // Distribute light children to slots by name (first matching slot wins).
+        let mut assigned: Vec<(NodeId, Vec<NodeId>)> = slots.iter().map(|&s| (s, Vec::new())).collect();
+        for &child in &light_children {
+            let name = match doc.nodes[child].kind {
+                NodeKind::Element { .. } => doc.attr(child, "slot").unwrap_or("").to_string(),
+                NodeKind::Text(ref t) if t.trim().is_empty() => continue,
+                NodeKind::Text(_) => String::new(),
+                _ => continue,
+            };
+            if let Some((_, nodes)) = assigned
+                .iter_mut()
+                .find(|(slot, _)| doc.attr(*slot, "name").unwrap_or("") == name)
+            {
+                nodes.push(child);
+            } else {
+                doc.nodes[child].parent = None; // unassigned: not rendered
+            }
+        }
+        for (slot, nodes) in assigned {
+            if nodes.is_empty() {
+                continue; // keep the slot's fallback content
+            }
+            for &old in &doc.nodes[slot].children.clone() {
+                doc.nodes[old].parent = None;
+            }
+            doc.nodes[slot].children.clear();
+            for node in nodes {
+                if matches!(doc.nodes[node].kind, NodeKind::Element { .. }) {
+                    doc.nodes[node].attrs.push((SHADOW_SLOTTED_ATTR.into(), scope.clone()));
+                }
+                doc.nodes[node].parent = Some(slot);
+                doc.nodes[slot].children.push(node);
+            }
+        }
+        for &child in &shadow_children {
+            doc.nodes[child].parent = Some(host);
+        }
+        doc.nodes[host].children = shadow_children;
+    }
 }
 
 /// Serialize a node and its descendants as HTML-like markup.
@@ -583,6 +681,23 @@ mod tests {
         assert_eq!(d.nodes[head].parent, Some(html));
         assert_eq!(d.nodes[body].parent, Some(html));
         (html, head, body)
+    }
+
+    #[test]
+    fn declarative_shadow_root_flattens_with_slots() {
+        let doc = parse(
+            r#"<x-card><template shadowrootmode="open"><style>p{color:red}</style><div class="frame"><slot name="title"></slot><slot>fallback</slot></div><slot name="hidden-panel"></slot></template><h2 slot="title">T</h2><p>body</p><span slot="nowhere">gone</span></x-card>"#,
+        );
+        let host = doc.elements_by_tag("x-card")[0];
+        assert!(doc.attr(host, SHADOW_HOST_ATTR).is_some());
+        let frame = doc.elements_by_tag("div")[0];
+        assert_eq!(doc.nodes[frame].parent, Some(host));
+        let text = doc.text_content(host);
+        assert!(text.contains('T') && text.contains("body"), "{text}");
+        assert!(!text.contains("gone") && !text.contains("fallback"), "{text}");
+        let h2 = doc.elements_by_tag("h2")[0];
+        assert!(doc.attr(h2, SHADOW_SLOTTED_ATTR).is_some());
+        assert!(doc.attr(frame, SHADOW_SCOPE_ATTR).is_some());
     }
 
     #[test]
