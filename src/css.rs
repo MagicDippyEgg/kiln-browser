@@ -168,16 +168,17 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
     // styles (HTML §15.1).
     let hint_order = rules.len();
     let mut order = rules.len() + 1;
-    let mut custom_properties: Vec<
-        Option<std::rc::Rc<std::collections::HashMap<String, std::sync::Arc<str>>>>,
-    > = vec![None; doc.nodes.len()];
+    let mut custom_properties: Vec<Option<std::rc::Rc<VarScope>>> = vec![None; doc.nodes.len()];
     let viewport_width = if viewport_width.is_finite() {
         viewport_width.max(0.0)
     } else {
         0.0
     };
+    let trace_started = std::time::Instant::now();
     collect_stylesheets(doc, doc.root, &mut order, &mut rules, viewport_width);
+    let parse_ms = trace_started.elapsed().as_secs_f64() * 1000.0;
     let index = RuleIndex::new(&rules);
+    let index_ms = trace_started.elapsed().as_secs_f64() * 1000.0 - parse_ms;
     let mut candidates: Vec<usize> = Vec::new();
     let mut out = vec![ComputedStyle::initial(); doc.nodes.len()];
     for id in 0..doc.nodes.len() {
@@ -265,10 +266,26 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
             if name.starts_with("--") {
                 continue;
             }
-            let value = if contains_var_function(&winner.value) {
+            let has_var = contains_var_function(&winner.value);
+            // Stylesheet and inline declarations were validated and expanded
+            // when parsed; only var()-substituted values and presentational
+            // hints (which may be shorthands) need parsing again.
+            if !has_var && winner.order != hint_order {
+                consider(
+                    &mut resolved_winners,
+                    name,
+                    &winner.value,
+                    winner.important,
+                    winner.inline_style,
+                    winner.specificity,
+                    winner.order,
+                );
+                continue;
+            }
+            let value = if has_var {
                 // With no custom properties in scope, var() fallbacks
                 // still apply.
-                let empty = std::collections::HashMap::<String, std::sync::Arc<str>>::new();
+                let empty = VarScope::default();
                 let properties = custom.as_deref().unwrap_or(&empty);
                 let mut budget = MAX_VAR_RESOLUTION_WORK;
                 let Some(value) =
@@ -318,6 +335,16 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
             }
         }
     }
+    if std::env::var_os("KILN_TRACE").is_some() {
+        eprintln!(
+            "[trace]   styles: parse {:.0} ms, index {:.0} ms, cascade {:.0} ms, {} rules, {} nodes",
+            parse_ms,
+            index_ms,
+            trace_started.elapsed().as_secs_f64() * 1000.0 - parse_ms - index_ms,
+            rules.len(),
+            doc.nodes.len()
+        );
+    }
     out
 }
 
@@ -339,16 +366,69 @@ fn is_custom_property_name(name: &str) -> bool {
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') || !ch.is_ascii())
 }
 
+/// Computed custom properties as a persistent chain: each scope holds only
+/// the names its element changed (None = removed) over its parent's scope,
+/// so elements that set a few variables never copy the inherited set.
+#[derive(Default)]
+struct VarScope {
+    vars: std::collections::HashMap<String, Option<std::sync::Arc<str>>>,
+    parent: Option<std::rc::Rc<VarScope>>,
+    depth: usize,
+}
+
+/// Chains deeper than this are flattened so lookups stay cheap.
+const MAX_VAR_SCOPE_DEPTH: usize = 12;
+
+impl VarScope {
+    fn get(&self, name: &str) -> Option<&str> {
+        let mut scope = self;
+        loop {
+            if let Some(value) = scope.vars.get(name) {
+                return value.as_deref();
+            }
+            scope = scope.parent.as_deref()?;
+        }
+    }
+
+    fn child(
+        parent: Option<std::rc::Rc<VarScope>>,
+        vars: std::collections::HashMap<String, Option<std::sync::Arc<str>>>,
+    ) -> VarScope {
+        let depth = parent.as_ref().map_or(0, |p| p.depth + 1);
+        if depth <= MAX_VAR_SCOPE_DEPTH {
+            return VarScope { vars, parent, depth };
+        }
+        // Flatten: nearest scope wins, removed names are dropped.
+        let mut flat = std::collections::HashMap::new();
+        let mut scope = parent.as_deref();
+        while let Some(current) = scope {
+            for (name, value) in &current.vars {
+                flat.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+            scope = current.parent.as_deref();
+        }
+        flat.retain(|_, value| value.is_some());
+        flat.extend(vars);
+        VarScope { vars: flat, parent: None, depth: 0 }
+    }
+}
+
+impl VarLookup for VarScope {
+    fn lookup(&self, name: &str) -> Option<&str> {
+        self.get(name)
+    }
+}
+
 fn compute_custom_properties(
-    parent: Option<&std::rc::Rc<std::collections::HashMap<String, std::sync::Arc<str>>>>,
+    parent: Option<&std::rc::Rc<VarScope>>,
     local: &std::collections::HashMap<String, Winner>,
-) -> Option<std::rc::Rc<std::collections::HashMap<String, std::sync::Arc<str>>>> {
+) -> Option<std::rc::Rc<VarScope>> {
     if local.is_empty() {
         return parent.cloned();
     }
 
     // `raw` is a layered view: this element's own values (None = removed)
-    // over the parent's computed map, which is never copied.
+    // over the parent's computed scope, which is never copied.
     let mut overrides: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
     let mut local_values = std::collections::HashMap::new();
@@ -378,27 +458,30 @@ fn compute_custom_properties(
         overrides: &overrides,
         parent: parent.map(|p| &**p),
     };
-    let mut computed = parent
-        .map(|properties| (**properties).clone())
-        .unwrap_or_default();
+    let mut changes: std::collections::HashMap<String, Option<std::sync::Arc<str>>> =
+        std::collections::HashMap::new();
     for name in reset {
-        computed.remove(&name);
+        changes.insert(name, None);
     }
     for (name, value) in &local_values {
         if cycles.contains(name) {
-            computed.remove(name);
+            changes.insert(name.clone(), None);
             continue;
         }
         let mut budget = MAX_VAR_RESOLUTION_WORK;
         let resolved = resolve_var_value(value, &raw, &mut vec![name.clone()], &mut budget);
-        if let Some(value) = resolved.filter(|value| value.len() <= MAX_CUSTOM_PROPERTY_VALUE_BYTES)
-        {
-            computed.insert(name.clone(), std::sync::Arc::<str>::from(value));
-        } else {
-            computed.remove(name);
-        }
+        let resolved = resolved
+            .filter(|value| value.len() <= MAX_CUSTOM_PROPERTY_VALUE_BYTES)
+            .map(|value| std::sync::Arc::<str>::from(value));
+        changes.insert(name.clone(), resolved);
     }
-    Some(std::rc::Rc::new(computed))
+    // Rules like `*, ::before { --x: 0 }` re-set inherited values on every
+    // element; share the parent's scope when nothing actually changed.
+    let parent_value = |name: &str| parent.and_then(|p| p.get(name));
+    if changes.iter().all(|(name, value)| parent_value(name) == value.as_deref()) {
+        return parent.cloned();
+    }
+    Some(std::rc::Rc::new(VarScope::child(parent.cloned(), changes)))
 }
 
 fn find_custom_property_cycles(
@@ -641,14 +724,14 @@ impl<V: AsRef<str>> VarLookup for std::collections::HashMap<String, V> {
 /// An element's own custom property values layered over its parent's.
 struct LayeredVars<'a> {
     overrides: &'a std::collections::HashMap<String, Option<String>>,
-    parent: Option<&'a std::collections::HashMap<String, std::sync::Arc<str>>>,
+    parent: Option<&'a VarScope>,
 }
 
 impl VarLookup for LayeredVars<'_> {
     fn lookup(&self, name: &str) -> Option<&str> {
         match self.overrides.get(name) {
             Some(value) => value.as_deref(),
-            None => self.parent.and_then(|p| p.get(name)).map(|v| &**v),
+            None => self.parent.and_then(|p| p.get(name)),
         }
     }
 }
@@ -4615,25 +4698,17 @@ fn matches_selector_with_scope(
                 .get(id)
                 .and_then(|n| n.parent)
                 .map_or(false, |p| rec(doc, p, sel, i - 1, scope_root)),
-            Combinator::NextSibling => {
-                let siblings = element_siblings(doc, id);
-                siblings
-                    .iter()
-                    .position(|&sibling| sibling == id)
-                    .and_then(|position| position.checked_sub(1))
-                    .map_or(false, |position| {
-                        rec(doc, siblings[position], sel, i - 1, scope_root)
-                    })
-            }
+            Combinator::NextSibling => previous_element_sibling(doc, id)
+                .is_some_and(|sibling| rec(doc, sibling, sel, i - 1, scope_root)),
             Combinator::GeneralSibling => {
-                let siblings = element_siblings(doc, id);
-                let Some(position) = siblings.iter().position(|&sibling| sibling == id) else {
-                    return false;
-                };
-                siblings[..position]
-                    .iter()
-                    .rev()
-                    .any(|&sibling| rec(doc, sibling, sel, i - 1, scope_root))
+                let mut sibling = previous_element_sibling(doc, id);
+                while let Some(current) = sibling {
+                    if rec(doc, current, sel, i - 1, scope_root) {
+                        return true;
+                    }
+                    sibling = previous_element_sibling(doc, current);
+                }
+                false
             }
             Combinator::Descendant => {
                 let mut p = doc.nodes.get(id).and_then(|n| n.parent);
@@ -4908,7 +4983,7 @@ fn matches_simple_with_scope(
         let class_attr = doc.attr(id, "class").unwrap_or("");
         if s.classes.iter().any(|wanted| {
             !class_attr
-                .split_ws_top_iter()
+                .split_ascii_whitespace()
                 .any(|class| class.eq_ignore_ascii_case(wanted))
         }) {
             return false;
@@ -4941,31 +5016,30 @@ fn matches_attribute_selector(selector: &AttributeSelector, actual: &str) -> boo
     let case_insensitive = selector
         .case_insensitive
         .unwrap_or_else(|| html_attribute_value_is_ascii_case_insensitive(&selector.name));
-    let actual = if case_insensitive {
-        actual.to_ascii_lowercase()
-    } else {
-        actual.to_string()
-    };
-    let expected = if case_insensitive {
-        expected.to_ascii_lowercase()
-    } else {
-        expected.to_string()
-    };
+    fn lower(text: &str, case_insensitive: bool) -> std::borrow::Cow<'_, str> {
+        if case_insensitive && text.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(text.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        }
+    }
+    let (actual, expected) = (lower(actual, case_insensitive), lower(expected, case_insensitive));
+    let (actual, expected) = (actual.as_ref(), expected.as_ref());
     match selector.operator {
         AttributeOperator::Present => true,
         AttributeOperator::Exact => actual == expected,
         AttributeOperator::Includes => {
-            !expected.is_empty() && split_css_whitespace(&actual).any(|word| word == expected)
+            !expected.is_empty() && split_css_whitespace(actual).any(|word| word == expected)
         }
         AttributeOperator::DashMatch => {
             actual == expected
                 || actual
-                    .strip_prefix(&expected)
+                    .strip_prefix(expected)
                     .is_some_and(|suffix| suffix.starts_with('-'))
         }
-        AttributeOperator::Prefix => !expected.is_empty() && actual.starts_with(&expected),
-        AttributeOperator::Suffix => !expected.is_empty() && actual.ends_with(&expected),
-        AttributeOperator::Substring => !expected.is_empty() && actual.contains(&expected),
+        AttributeOperator::Prefix => !expected.is_empty() && actual.starts_with(expected),
+        AttributeOperator::Suffix => !expected.is_empty() && actual.ends_with(expected),
+        AttributeOperator::Substring => !expected.is_empty() && actual.contains(expected),
     }
 }
 
@@ -5025,6 +5099,28 @@ fn html_attribute_value_is_ascii_case_insensitive(name: &str) -> bool {
             | "valuetype"
             | "vlink"
     )
+}
+
+/// The children of `id`'s parent and `id`'s position among them.
+fn sibling_slot(doc: &Document, id: NodeId) -> Option<(&[NodeId], usize)> {
+    let parent = doc.nodes.get(id)?.parent?;
+    let children = &doc.nodes.get(parent)?.children;
+    let position = children.iter().position(|&child| child == id)?;
+    Some((children, position))
+}
+
+fn is_element(doc: &Document, id: NodeId) -> bool {
+    matches!(doc.nodes.get(id).map(|node| &node.kind), Some(NodeKind::Element { .. }))
+}
+
+fn previous_element_sibling(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let (children, position) = sibling_slot(doc, id)?;
+    children[..position].iter().rev().copied().find(|&child| is_element(doc, child))
+}
+
+fn next_element_sibling(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let (children, position) = sibling_slot(doc, id)?;
+    children[position + 1..].iter().copied().find(|&child| is_element(doc, child))
 }
 
 fn element_siblings(doc: &Document, id: NodeId) -> Vec<NodeId> {
@@ -5238,14 +5334,15 @@ fn matches_pseudo(doc: &Document, id: NodeId, pseudo: &PseudoClass, scope_root: 
             })
         }),
         PseudoClass::FirstChild | PseudoClass::LastChild | PseudoClass::OnlyChild => {
-            let siblings = element_siblings(doc, id);
-            let Some(position) = siblings.iter().position(|&child| child == id) else {
+            if doc.nodes.get(id).and_then(|node| node.parent).is_none() {
                 return false;
-            };
+            }
+            let first = previous_element_sibling(doc, id).is_none();
+            let last = next_element_sibling(doc, id).is_none();
             match pseudo {
-                PseudoClass::FirstChild => position == 0,
-                PseudoClass::LastChild => position + 1 == siblings.len(),
-                PseudoClass::OnlyChild => siblings.len() == 1,
+                PseudoClass::FirstChild => first,
+                PseudoClass::LastChild => last,
+                PseudoClass::OnlyChild => first && last,
                 _ => false,
             }
         }

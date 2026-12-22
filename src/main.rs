@@ -47,6 +47,7 @@ const MAX_PAGE_IMAGES: usize = 128;
 const MAX_PAGE_STYLESHEETS: usize = 64;
 const MAX_PAGE_STYLESHEET_ATTEMPTS: usize = 96;
 const MAX_PARALLEL_SUBRESOURCE_FETCHES: usize = 12;
+const MAX_PREFETCHED_SCRIPTS: usize = 64;
 const MAX_PAGE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PAGE_DECODED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
@@ -83,7 +84,20 @@ struct Page {
     layout: LayoutBox,
     images: ImageMap,
     script_errors: Vec<String>,
+    /// Network images still downloading in the background (progressive
+    /// loading); the shell merges them in and relayouts when they arrive.
+    pending_images: Option<std::sync::mpsc::Receiver<ImageMap>>,
 }
+
+/// When set (by the interactive shell and the headless driver), pages are
+/// shown before their network images arrive.
+static PROGRESSIVE_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn enable_progressive_images() {
+    PROGRESSIVE_IMAGES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+const IMAGE_THREAD_STACK: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusTarget {
@@ -526,8 +540,18 @@ fn load_page_from_resource_once(
         eprintln!("[trace] source bytes={} links={}", source.len(), document.elements_by_tag("link").len());
     }
     let initial_base_url = resolve_document_base_url(&document, &final_url);
-    let sheets_loaded = load_external_stylesheets(&mut document, initial_base_url.as_str());
-    mark("stylesheets");
+    let script_urls = external_script_urls(&document, initial_base_url.as_str());
+    let https_document = initial_base_url.scheme() == "https";
+    let (sheets_loaded, prefetched) = std::thread::scope(|scope| {
+        let prefetch = scope.spawn(|| prefetch_scripts(&script_urls, https_document));
+        let sheets = load_external_stylesheets(&mut document, initial_base_url.as_str());
+        (sheets, prefetch.join().unwrap_or_default())
+    });
+    let prefetched: ScriptPrefetch = std::cell::RefCell::new(ScriptPrefetchState {
+        requested: prefetched.keys().cloned().collect(),
+        bodies: prefetched,
+    });
+    mark("stylesheets+script prefetch");
     let mut script_context = if matches!(initial_base_url.scheme(), "http" | "https") {
         let document_origin =
             Url::parse(&final_url).map_err(|error| format!("invalid document URL: {error}"))?;
@@ -559,7 +583,7 @@ fn load_page_from_resource_once(
     let base_document_url = final_url.clone();
     let mut scripts = script_context.run_scripts_with_loader(&mut document, |doc, id| {
         let script_base_url = resolve_document_base_url(doc, &base_document_url);
-        fetch_external_script_source(doc, id, script_base_url.as_str())
+        load_script_source(&prefetched, doc, id, script_base_url.as_str())
     });
     let ready = script_context.dispatch_document_content_loaded(&mut document);
     scripts.executed += ready.executed;
@@ -569,7 +593,7 @@ fn load_page_from_resource_once(
     let dynamic_ready =
         script_context.run_pending_dynamic_scripts_with_loader(&mut document, |doc, id| {
             let script_base_url = resolve_document_base_url(doc, &base_document_url);
-            fetch_external_script_source(doc, id, script_base_url.as_str())
+            load_script_source(&prefetched, doc, id, script_base_url.as_str())
         });
     scripts.executed += dynamic_ready.executed;
     scripts.skipped += dynamic_ready.skipped;
@@ -583,7 +607,7 @@ fn load_page_from_resource_once(
     let dynamic_timers =
         script_context.run_pending_dynamic_scripts_with_loader(&mut document, |doc, id| {
             let script_base_url = resolve_document_base_url(doc, &base_document_url);
-            fetch_external_script_source(doc, id, script_base_url.as_str())
+            load_script_source(&prefetched, doc, id, script_base_url.as_str())
         });
     scripts.executed += dynamic_timers.executed;
     scripts.skipped += dynamic_timers.skipped;
@@ -602,7 +626,7 @@ fn load_page_from_resource_once(
     let load_dynamic =
         script_context.run_pending_dynamic_scripts_with_loader(&mut document, |doc, id| {
             let script_base_url = resolve_document_base_url(doc, &base_document_url);
-            fetch_external_script_source(doc, id, script_base_url.as_str())
+            load_script_source(&prefetched, doc, id, script_base_url.as_str())
         });
     scripts.executed += load_dynamic.executed;
     scripts.skipped += load_dynamic.skipped;
@@ -611,12 +635,49 @@ fn load_page_from_resource_once(
     let duckduckgo_search_results =
         source_has_duckduckgo_search_results || document_has_duckduckgo_search_results(&document);
     mark("scripts");
+    if trace {
+        eprintln!("[trace]   script fetch (serial) {:.0} ms", trace_take(TRACE_SCRIPT_FETCH));
+    }
     let base_url = resolve_document_base_url(&document, &final_url);
     let styles = css::compute_styles_for_viewport(&document, viewport_width);
     mark("styles");
-    let images =
-        load_images_with_styles(&document, base_url.as_str(), viewport_width, Some(&styles));
+    let progressive = PROGRESSIVE_IMAGES.load(std::sync::atomic::Ordering::Relaxed);
+    let mut pending_images = None;
+    let images = if progressive {
+        // Inline SVGs and data: images now; network images in the background.
+        let quick = load_images_inner(&document, base_url.as_str(), viewport_width, Some(&styles), false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let background_doc = document.clone();
+        let background_styles = styles.clone();
+        let background_base = base_url.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("kiln-images".into())
+            .stack_size(IMAGE_THREAD_STACK)
+            .spawn(move || {
+                let images = load_images_with_styles(
+                    &background_doc,
+                    &background_base,
+                    viewport_width,
+                    Some(&background_styles),
+                );
+                let _ = tx.send(images);
+            });
+        if spawned.is_ok() {
+            pending_images = Some(rx);
+        }
+        quick
+    } else {
+        load_images_with_styles(&document, base_url.as_str(), viewport_width, Some(&styles))
+    };
     mark("images");
+    if trace {
+        eprintln!(
+            "[trace]   image fetch {:.0} ms, decode {:.0} ms, inline svg {:.0} ms",
+            trace_take(TRACE_IMAGE_FETCH),
+            trace_take(TRACE_IMAGE_DECODE),
+            trace_take(TRACE_SVG)
+        );
+    }
     let title = document
         .elements_by_tag("title")
         .first()
@@ -653,6 +714,7 @@ fn load_page_from_resource_once(
         layout: tree,
         images,
         script_errors: scripts.errors,
+        pending_images,
     })
 }
 
@@ -781,11 +843,41 @@ fn validate_form_submission_target(
     Ok(())
 }
 
+/// Cumulative microseconds spent in named load sub-phases (KILN_TRACE).
+static TRACE_COUNTERS: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+const TRACE_SCRIPT_FETCH: usize = 0;
+const TRACE_IMAGE_FETCH: usize = 1;
+const TRACE_IMAGE_DECODE: usize = 2;
+const TRACE_SVG: usize = 3;
+
+fn trace_add(counter: usize, since: std::time::Instant) {
+    TRACE_COUNTERS[counter].fetch_add(
+        since.elapsed().as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn trace_take(counter: usize) -> f64 {
+    TRACE_COUNTERS[counter].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
+}
+
 fn fetch_external_script_source(
     doc: &Document,
     id: NodeId,
     document_url: &str,
 ) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    let result = fetch_external_script_source_inner(doc, id, document_url);
+    trace_add(TRACE_SCRIPT_FETCH, started);
+    result
+}
+
+fn external_script_url(doc: &Document, id: NodeId, document_url: &str) -> Result<Url, String> {
     let base =
         Url::parse(document_url).map_err(|error| format!("invalid document URL: {error}"))?;
     if !matches!(base.scheme(), "http" | "https") {
@@ -799,13 +891,10 @@ fn fetch_external_script_source(
     let target = base
         .join(src)
         .map_err(|error| format!("invalid external script URL: {error}"))?;
-    let target = validate_http_url(target)?;
-    let https_only = base.scheme() == "https";
-    let resource = fetch_resource_with_policy(
-        target.as_str(),
-        script::MAX_EXTERNAL_SCRIPT_SOURCE_BYTES,
-        https_only,
-    )?;
+    validate_http_url(target)
+}
+
+fn external_script_body(resource: LoadedResource) -> Result<String, String> {
     if !(200..300).contains(&resource.status) {
         return Err(format!(
             "external script fetch failed with HTTP status {}",
@@ -819,6 +908,103 @@ fn fetch_external_script_source(
         &resource.bytes,
         resource.content_type.as_deref(),
     ))
+}
+
+fn fetch_external_script_source_inner(
+    doc: &Document,
+    id: NodeId,
+    document_url: &str,
+) -> Result<String, String> {
+    let target = external_script_url(doc, id, document_url)?;
+    let https_only = document_url.starts_with("https:");
+    let resource = fetch_resource_with_policy(
+        target.as_str(),
+        script::MAX_EXTERNAL_SCRIPT_SOURCE_BYTES,
+        https_only,
+    )?;
+    external_script_body(resource)
+}
+
+/// Script bodies fetched ahead of execution, keyed by absolute URL, and
+/// every URL already requested (so a script is never prefetched twice).
+#[derive(Default)]
+struct ScriptPrefetchState {
+    bodies: std::collections::HashMap<String, Result<String, String>>,
+    requested: std::collections::HashSet<String>,
+}
+
+type ScriptPrefetch = std::cell::RefCell<ScriptPrefetchState>;
+
+/// URLs of the external scripts the parsed document will run, in order.
+fn external_script_urls(doc: &Document, document_url: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    doc.elements_by_tag("script")
+        .into_iter()
+        .filter(|&id| !inside_template(doc, id) && doc.attr(id, "src").is_some())
+        .filter(|&id| match doc.attr(id, "type").map(str::trim) {
+            None | Some("") => true,
+            Some(value) => {
+                value.eq_ignore_ascii_case("module") || script::is_javascript_mime_type_essence(value)
+            }
+        })
+        .filter_map(|id| external_script_url(doc, id, document_url).ok())
+        .map(|url| url.to_string())
+        .filter(|url| seen.insert(url.clone()))
+        .take(MAX_PREFETCHED_SCRIPTS)
+        .collect()
+}
+
+/// Fetch script bodies in parallel so execution never waits on the
+/// network one script at a time.
+fn prefetch_scripts(urls: &[String], https_only: bool) -> std::collections::HashMap<String, Result<String, String>> {
+    let jobs = urls
+        .iter()
+        .map(|url| (url.clone(), script::MAX_EXTERNAL_SCRIPT_SOURCE_BYTES, https_only))
+        .collect::<Vec<_>>();
+    urls.iter()
+        .cloned()
+        .zip(fetch_resources_bounded(&jobs).into_iter().map(|r| r.and_then(external_script_body)))
+        .collect()
+}
+
+/// Use a prefetched body when there is one, else fetch now.
+fn load_script_source(
+    prefetched: &ScriptPrefetch,
+    doc: &Document,
+    id: NodeId,
+    document_url: &str,
+) -> Result<String, String> {
+    let Ok(url) = external_script_url(doc, id, document_url) else {
+        return fetch_external_script_source(doc, id, document_url);
+    };
+    if let Some(body) = prefetched.borrow_mut().bodies.remove(url.as_str()) {
+        return body;
+    }
+    // A script inserted by page code: fetch it together with every other
+    // not-yet-requested script now in the document.
+    let mut state = prefetched.borrow_mut();
+    if state.requested.len() < MAX_PREFETCHED_SCRIPTS * 2 {
+        let mut batch = external_script_urls(doc, document_url)
+            .into_iter()
+            .filter(|candidate| !state.requested.contains(candidate))
+            .collect::<Vec<_>>();
+        if !batch.contains(&url.to_string()) {
+            batch.push(url.to_string());
+        }
+        if batch.len() > 1 {
+            state.requested.extend(batch.iter().cloned());
+            let started = std::time::Instant::now();
+            let fetched = prefetch_scripts(&batch, document_url.starts_with("https:"));
+            trace_add(TRACE_SCRIPT_FETCH, started);
+            state.bodies.extend(fetched);
+            if let Some(body) = state.bodies.remove(url.as_str()) {
+                return body;
+            }
+        }
+    }
+    state.requested.insert(url.to_string());
+    drop(state);
+    fetch_external_script_source(doc, id, document_url)
 }
 
 fn fetch_page_script_resource(
@@ -917,7 +1103,20 @@ fn fetch_resource_with_policy(
     limit: usize,
     https_only: bool,
 ) -> Result<LoadedResource, String> {
-    fetch_resource_with_origin_policy(address, limit, https_only, None)
+    let started = std::time::Instant::now();
+    let result = fetch_resource_with_origin_policy(address, limit, https_only, None);
+    if std::env::var_os("KILN_TRACE_FETCH").is_some() {
+        static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let origin = *PROCESS_START.get_or_init(std::time::Instant::now);
+        eprintln!(
+            "[fetch] start {:>6.0} took {:>6.0} ms {:>9} {}",
+            started.saturating_duration_since(origin).as_secs_f64() * 1000.0,
+            started.elapsed().as_secs_f64() * 1000.0,
+            result.as_ref().map_or_else(|e| e.chars().take(40).collect(), |r| r.bytes.len().to_string()),
+            address.chars().take(140).collect::<String>()
+        );
+    }
+    result
 }
 
 fn fetch_resource_with_origin_policy(
@@ -1361,6 +1560,17 @@ fn load_images_with_styles(
     viewport_width: f32,
     styles: Option<&[crate::model::ComputedStyle]>,
 ) -> ImageMap {
+    load_images_inner(doc, document_url, viewport_width, styles, true)
+}
+
+/// With `network` false only data: URLs and inline SVGs are decoded.
+fn load_images_inner(
+    doc: &Document,
+    document_url: &str,
+    viewport_width: f32,
+    styles: Option<&[crate::model::ComputedStyle]>,
+    network: bool,
+) -> ImageMap {
     let mut images = ImageMap::new();
     let Ok(base) = Url::parse(document_url) else {
         return images;
@@ -1537,12 +1747,14 @@ fn load_images_with_styles(
                 (None, None) => None,
                 (w, h) => Some((w.unwrap_or(0.0), h.unwrap_or(0.0))),
             };
+            let svg_started = std::time::Instant::now();
             let decoded = svg::rasterize(markup.as_bytes(), target).ok().map(Arc::new);
+            trace_add(TRACE_SVG, svg_started);
             images.insert(id, decoded);
         }
     }
 
-    let mut next_job = 0;
+    let mut next_job = if network { 0 } else { jobs.len() };
     while next_job < jobs.len() {
         let page_remaining = MAX_PAGE_IMAGE_BYTES.saturating_sub(encoded_bytes);
         if page_remaining == 0 {
@@ -1557,7 +1769,10 @@ fn load_images_with_styles(
             .iter()
             .map(|job| (job.key.clone(), limit, job.https_only))
             .collect::<Vec<_>>();
+        let fetch_started = std::time::Instant::now();
         let resources = fetch_resources_bounded(&requests);
+        trace_add(TRACE_IMAGE_FETCH, fetch_started);
+        let decode_started = std::time::Instant::now();
 
         for (job, loaded) in jobs[next_job..end_job].iter().zip(resources) {
             let decoded = match loaded {
@@ -1591,6 +1806,7 @@ fn load_images_with_styles(
                 images.insert(id, decoded.clone());
             }
         }
+        trace_add(TRACE_IMAGE_DECODE, decode_started);
         next_job = end_job;
     }
     images
@@ -3664,6 +3880,7 @@ mod tests {
             layout,
             images,
             script_errors: Vec::new(),
+            pending_images: None,
         }
     }
 
@@ -4090,8 +4307,24 @@ mod tests {
                     content_type: "application/javascript",
                     body: b"globalThis.order += 'D';".to_vec(),
                 },
+                // Speculative prefetches against the original base; their
+                // results are unused because scripts resolve URLs at run time.
+                ByteRoute {
+                    path: "/shared/defer.js".into(),
+                    status: 404,
+                    location: None,
+                    content_type: "text/plain",
+                    body: Vec::new(),
+                },
+                ByteRoute {
+                    path: "/shared/async.js".into(),
+                    status: 404,
+                    location: None,
+                    content_type: "text/plain",
+                    body: Vec::new(),
+                },
             ],
-            4,
+            6,
         );
         let font = paint::load_default_font().unwrap();
         let page = load_page(&format!("{base}/start"), 800.0, &font).unwrap();

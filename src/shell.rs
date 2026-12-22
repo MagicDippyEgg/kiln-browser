@@ -485,6 +485,7 @@ fn normalize_wheel((x, y): (f32, f32), wayland: bool) -> (f32, f32) {
 }
 
 pub(crate) fn run_browser(start: String, font: Font) -> Result<(), String> {
+    crate::enable_progressive_images();
     // minifb tries Wayland first whenever a Wayland display is available.
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let mut window = Window::new(
@@ -970,6 +971,24 @@ impl Shell {
             }
 
             let tab = &mut self.tabs[index];
+            if let Some(page) = tab.page.as_mut() {
+                let arrived = page.pending_images.as_ref().map(|rx| rx.try_recv());
+                match arrived {
+                    Some(Ok(images)) => {
+                        page.pending_images = None;
+                        page.images.extend(images);
+                        if index == self.active {
+                            relayout_page(page, &font, width);
+                            tab.layout_width = width;
+                            self.dirty = true;
+                        } else {
+                            tab.layout_width = 0.0;
+                        }
+                    }
+                    Some(Err(mpsc::TryRecvError::Disconnected)) => page.pending_images = None,
+                    _ => {}
+                }
+            }
             let mut navigation = None;
             if let Some(page) = tab.page.as_mut() {
                 let timers = page.script_context.dispatch_due_timers(&mut page.document);
@@ -2627,6 +2646,7 @@ fn draw_text_caret(frame: &mut Frame, page: &Page, node: &LayoutBox, scroll_y: f
 /// `hover:X,Y` `wheel:DY` `wait` `resize:WxH` `shot:FILE.png` `assert-url:SUBSTR`
 /// `assert-text:SUBSTR` `tab:N`.
 pub(crate) fn run_script(args: &[String], font: Font) -> Result<(), String> {
+    crate::enable_progressive_images();
     let (w, h) = args
         .first()
         .and_then(|size| size.split_once('x'))
@@ -2704,7 +2724,10 @@ pub(crate) fn run_script(args: &[String], font: Font) -> Result<(), String> {
             }
             "wait" => {
                 let deadline = Instant::now() + Duration::from_secs(40);
-                while shell.tabs.iter().any(|tab| tab.loading.is_some()) {
+                while shell.tabs.iter().any(|tab| {
+                    tab.loading.is_some()
+                        || tab.page.as_ref().is_some_and(|page| page.pending_images.is_some())
+                }) {
                     if Instant::now() > deadline {
                         return Err("timed out waiting for page load".into());
                     }
