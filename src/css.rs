@@ -275,6 +275,9 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
             parent.propagated_text_decoration
         });
         style.propagated_text_decoration = style.text_decoration.union(inherited_decoration);
+        if style.opacity == 0.0 && inline_opacity_is_entrance_animation(doc, id, &winners, &style) {
+            style.opacity = 1.0;
+        }
         out[id] = style;
     }
     // CSS Overflow 3 §3.3: overflow on the root element (or, when that is
@@ -292,7 +295,10 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
 }
 
 const MAX_CUSTOM_PROPERTY_NAME_BYTES: usize = 128;
-const MAX_CUSTOM_PROPERTIES_PER_ELEMENT: usize = 256;
+const MAX_CUSTOM_PROPERTIES_PER_ELEMENT: usize = 16 * 1024;
+/// Longest chain of custom properties referring to one another that the
+/// cycle check follows (bounds its recursion).
+const MAX_CUSTOM_PROPERTY_REFERENCE_DEPTH: usize = 128;
 const MAX_CUSTOM_PROPERTY_VALUE_BYTES: usize = 64 * 1024;
 const MAX_VAR_RESOLUTION_WORK: usize = 256 * 1024;
 const MAX_VAR_RESOLUTION_DEPTH: usize = 64;
@@ -378,7 +384,7 @@ fn find_custom_property_cycles(
         stack: &mut Vec<String>,
         cycles: &mut std::collections::HashSet<String>,
     ) {
-        if stack.len() >= MAX_CUSTOM_PROPERTIES_PER_ELEMENT {
+        if stack.len() >= MAX_CUSTOM_PROPERTY_REFERENCE_DEPTH {
             return;
         }
         states.insert(name.to_string(), 1);
@@ -803,6 +809,23 @@ impl RuleIndex {
     }
 }
 
+/// Server-rendered animation libraries emit `style="opacity:0"` on content
+/// that their scripts fade in; Kiln does not run those scripts, so the
+/// content would stay invisible. An in-flow element with text whose zero
+/// opacity comes from its inline style is treated as fully visible.
+fn inline_opacity_is_entrance_animation(
+    doc: &Document,
+    id: NodeId,
+    winners: &std::collections::HashMap<String, Winner>,
+    style: &ComputedStyle,
+) -> bool {
+    winners.get("opacity").is_some_and(|winner| winner.inline_style)
+        && !matches!(style.position, Position::Absolute | Position::Fixed)
+        && style.visibility == Visibility::Visible
+        && style.display != Display::None
+        && !doc.rendered_text(id).trim().is_empty()
+}
+
 /// The shadow tree an element belongs to (0 for the document tree).
 fn element_shadow_scope(doc: &Document, id: NodeId) -> u32 {
     doc.attr(id, crate::html::SHADOW_SCOPE_ATTR)
@@ -917,6 +940,7 @@ fn consider(
         || (is_custom
             && (value.len() > MAX_CUSTOM_PROPERTY_VALUE_BYTES
                 || (!map.contains_key(&key)
+                    && map.len() >= MAX_CUSTOM_PROPERTIES_PER_ELEMENT
                     && map
                         .keys()
                         .filter(|existing| existing.starts_with("--"))
@@ -2297,10 +2321,101 @@ fn split_css_declarations(source: &str) -> Vec<&str> {
     declarations
 }
 
+/// Physical name for a logical longhand (horizontal, left-to-right writing).
+fn physical_property_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "inline-size" => "width",
+        "block-size" => "height",
+        "min-inline-size" => "min-width",
+        "max-inline-size" => "max-width",
+        "min-block-size" => "min-height",
+        "max-block-size" => "max-height",
+        "margin-inline-start" => "margin-left",
+        "margin-inline-end" => "margin-right",
+        "margin-block-start" => "margin-top",
+        "margin-block-end" => "margin-bottom",
+        "padding-inline-start" => "padding-left",
+        "padding-inline-end" => "padding-right",
+        "padding-block-start" => "padding-top",
+        "padding-block-end" => "padding-bottom",
+        "inset-inline-start" => "left",
+        "inset-inline-end" => "right",
+        "inset-block-start" => "top",
+        "inset-block-end" => "bottom",
+        "border-inline-start" => "border-left",
+        "border-inline-end" => "border-right",
+        "border-block-start" => "border-top",
+        "border-block-end" => "border-bottom",
+        "border-inline-start-width" => "border-left-width",
+        "border-inline-end-width" => "border-right-width",
+        "border-block-start-width" => "border-top-width",
+        "border-block-end-width" => "border-bottom-width",
+        "border-inline-start-color" => "border-left-color",
+        "border-inline-end-color" => "border-right-color",
+        "border-block-start-color" => "border-top-color",
+        "border-block-end-color" => "border-bottom-color",
+        "border-start-start-radius" => "border-top-left-radius",
+        "border-start-end-radius" => "border-top-right-radius",
+        "border-end-start-radius" => "border-bottom-left-radius",
+        "border-end-end-radius" => "border-bottom-right-radius",
+        _ => return None,
+    })
+}
+
+/// Expand a two-value logical shorthand (`margin-inline: 1px 2px`) into its
+/// physical longhands, as `name:value` declaration strings.
+fn expand_logical_shorthand(name: &str, value: &str) -> Option<Vec<String>> {
+    let (start, end) = match name {
+        "margin-inline" => ("margin-left", "margin-right"),
+        "margin-block" => ("margin-top", "margin-bottom"),
+        "padding-inline" => ("padding-left", "padding-right"),
+        "padding-block" => ("padding-top", "padding-bottom"),
+        "inset-inline" => ("left", "right"),
+        "inset-block" => ("top", "bottom"),
+        "border-inline" => ("border-left", "border-right"),
+        "border-block" => ("border-top", "border-bottom"),
+        "border-inline-width" => ("border-left-width", "border-right-width"),
+        "border-block-width" => ("border-top-width", "border-bottom-width"),
+        "border-inline-color" => ("border-left-color", "border-right-color"),
+        "border-block-color" => ("border-top-color", "border-bottom-color"),
+        _ => return None,
+    };
+    let (value, important) = strip_important(value.trim());
+    let suffix = if important { " !important" } else { "" };
+    // Border shorthands take one value applied to both sides.
+    let parts: Vec<String> = if name.starts_with("border-inline") && !name.ends_with("-width") && !name.ends_with("-color")
+        || name.starts_with("border-block") && !name.ends_with("-width") && !name.ends_with("-color")
+    {
+        vec![value.to_string()]
+    } else {
+        split_top(value, ' ').into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
+    };
+    let (first, second) = match parts.as_slice() {
+        [one] => (one.clone(), one.clone()),
+        [a, b] => (a.clone(), b.clone()),
+        _ => return Some(Vec::new()),
+    };
+    Some(vec![format!("{start}:{first}{suffix}"), format!("{end}:{second}{suffix}")])
+}
+
 fn parse_declarations(s: &str) -> Vec<Declaration> {
     split_css_declarations(s)
         .into_iter()
+        .flat_map(|x| {
+            let Some((name, value)) = x.split_once(':') else {
+                return vec![x.to_string()];
+            };
+            let lower = name.trim().to_ascii_lowercase();
+            if let Some(expanded) = expand_logical_shorthand(&lower, value) {
+                return expanded;
+            }
+            match physical_property_name(&lower) {
+                Some(physical) => vec![format!("{physical}:{value}")],
+                None => vec![x.to_string()],
+            }
+        })
         .filter_map(|x| {
+            let x = x.as_str();
             let (n, v) = x.split_once(':')?;
             let raw_name = n.trim();
             let n = if raw_name.starts_with("--") {
@@ -9254,6 +9369,20 @@ mod grid_tests {
         assert_eq!(styles[id("light")].color, 0x800080);
         let host = doc.elements_by_tag("x-a")[0];
         assert_eq!(styles[host].display, Display::Block);
+    }
+
+    #[test]
+    fn logical_properties_map_to_physical_sides() {
+        let declarations = parse_declarations(
+            "inline-size: 16ch; margin-inline: 4px 8px; padding-block: 2px; inset-inline-start: 3px !important",
+        );
+        let get = |name: &str| declarations.iter().find(|d| d.name == name).map(|d| (d.value.clone(), d.important));
+        assert_eq!(get("width"), Some(("16ch".into(), false)));
+        assert_eq!(get("margin-left"), Some(("4px".into(), false)));
+        assert_eq!(get("margin-right"), Some(("8px".into(), false)));
+        assert_eq!(get("padding-top"), Some(("2px".into(), false)));
+        assert_eq!(get("padding-bottom"), Some(("2px".into(), false)));
+        assert_eq!(get("left"), Some(("3px".into(), true)));
     }
 
     #[test]

@@ -522,6 +522,9 @@ fn load_page_from_resource_once(
     };
     let mut document = html::parse(&source);
     mark("parse");
+    if trace {
+        eprintln!("[trace] source bytes={} links={}", source.len(), document.elements_by_tag("link").len());
+    }
     let initial_base_url = resolve_document_base_url(&document, &final_url);
     let sheets_loaded = load_external_stylesheets(&mut document, initial_base_url.as_str());
     mark("stylesheets");
@@ -1526,6 +1529,9 @@ fn load_external_stylesheets(doc: &mut Document, base_url: &str) -> usize {
         let Ok(url) = base.join(href) else {
             continue;
         };
+        if std::env::var_os("KILN_TRACE").is_some() {
+            eprintln!("[trace] sheet job {} {}", jobs.len(), url);
+        }
         let url = if base.scheme() == "file" {
             if url.scheme() != "file" {
                 continue;
@@ -1540,6 +1546,9 @@ fn load_external_stylesheets(doc: &mut Document, base_url: &str) -> usize {
         jobs.push((link, url.to_string(), base.scheme() == "https"));
     }
     let mut loaded = 0;
+    if std::env::var_os("KILN_TRACE").is_some() {
+        eprintln!("[trace] stylesheet links: {}", jobs.len());
+    }
     for batch in jobs.chunks(MAX_PAGE_STYLESHEETS) {
         let requests = batch
             .iter()
@@ -1550,10 +1559,20 @@ fn load_external_stylesheets(doc: &mut Document, base_url: &str) -> usize {
             if loaded >= MAX_PAGE_STYLESHEETS {
                 break;
             }
-            let Ok(resource) = resource else {
-                continue;
+            let trace = std::env::var_os("KILN_TRACE").is_some();
+            let resource = match resource {
+                Ok(resource) => resource,
+                Err(error) => {
+                    if trace {
+                        eprintln!("[trace] stylesheet failed: {url}: {error}", url = batch_url(batch, *link));
+                    }
+                    continue;
+                }
             };
             if !(200..300).contains(&resource.status) {
+                if trace {
+                    eprintln!("[trace] stylesheet status {}: {}", resource.status, resource.final_url);
+                }
                 continue;
             }
             let css =
@@ -1562,6 +1581,8 @@ fn load_external_stylesheets(doc: &mut Document, base_url: &str) -> usize {
             let css = resolve_css_imports(&css, &sheet_url, base.scheme() == "https", 0);
             if insert_style_after(doc, *link, &css) {
                 loaded += 1;
+            } else if trace {
+                eprintln!("[trace] stylesheet not inserted: {}", resource.final_url);
             }
         }
         if loaded >= MAX_PAGE_STYLESHEETS {
@@ -1569,6 +1590,10 @@ fn load_external_stylesheets(doc: &mut Document, base_url: &str) -> usize {
         }
     }
     loaded
+}
+
+fn batch_url(batch: &[(usize, String, bool)], link: usize) -> &str {
+    batch.iter().find(|(id, _, _)| *id == link).map_or("", |(_, url, _)| url.as_str())
 }
 
 /// Inline a stylesheet's leading `@import` rules (two levels deep at most)

@@ -2807,6 +2807,15 @@ fn dump_layout(node: &LayoutBox, doc: &Document, depth: usize, out: &mut String)
     if node.style.float != crate::model::Float::None {
         let _ = write!(out, " float={:?}", node.style.float);
     }
+    if node.style.opacity < 1.0 {
+        let _ = write!(out, " opacity={}", node.style.opacity);
+    }
+    if node.style.visibility != crate::model::Visibility::Visible {
+        let _ = write!(out, " visibility={:?}", node.style.visibility);
+    }
+    if node.text.is_some() && node.style.color != 0 {
+        let _ = write!(out, " color={:#x}", node.style.color);
+    }
     if let Some(text) = &node.text {
         let _ = write!(out, " {:?}", text.chars().take(50).collect::<String>());
     }

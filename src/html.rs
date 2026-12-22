@@ -1016,3 +1016,25 @@ mod tests {
         assert_eq!(d.text_content(d.root), "outerinnertaildone");
     }
 }
+
+#[cfg(test)]
+mod scratch_probe {
+    #[test]
+    fn probe_links() {
+        let Ok(path) = std::env::var("KILN_PROBE") else { return };
+        let source = std::fs::read_to_string(path).unwrap();
+        let doc = super::parse(&source);
+        let links = doc.elements_by_tag("link");
+        eprintln!("links={}", links.len());
+        let sheets: Vec<_> = links.iter().copied().filter(|&l| doc.attr(l, "rel").is_some_and(|r| r.contains("stylesheet"))).collect();
+        eprintln!("sheets={}", sheets.len());
+        for &l in sheets.iter().skip(22).take(4) {
+            let mut chain = vec![];
+            let mut p = doc.nodes[l].parent;
+            while let Some(x) = p { chain.push(doc.tag_name(x).unwrap_or("#").to_string()); p = doc.nodes[x].parent; }
+            eprintln!("SHEET {:?} {:?}", doc.attr(l, "href"), chain);
+        }
+        let scripts = doc.elements_by_tag("script");
+        for &s in scripts.iter().take(6) { eprintln!("script len={} type={:?}", doc.text_content(s).len(), doc.attr(s,"type")); }
+    }
+}

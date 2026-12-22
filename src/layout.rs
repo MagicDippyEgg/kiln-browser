@@ -4535,6 +4535,28 @@ mod tests {
     }
 
     #[test]
+    fn text_directly_in_flex_and_grid_containers_is_laid_out() {
+        let doc = crate::html::parse(
+            r#"<div style="display:flex">Platform <span>x</span></div><div style="display:grid">Grid text</div><div style="display:flex;flex-direction:column">Column text</div>"#,
+        );
+        let styles = crate::css::compute_styles(&doc);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 400.0, &font);
+        let mut texts = Vec::new();
+        fn collect(node: &LayoutBox, out: &mut Vec<String>) {
+            if let Some(text) = &node.text {
+                out.push(text.clone());
+            }
+            node.children.iter().for_each(|c| collect(c, out));
+        }
+        collect(&tree, &mut texts);
+        let all = texts.join(" ");
+        for expected in ["Platform", "Grid", "Column"] {
+            assert!(all.contains(expected), "{expected} missing from {all:?}");
+        }
+    }
+
+    #[test]
     fn flex_grow_distributes_free_row_space() {
         let doc = crate::html::parse(
             r#"<div style="display:flex;width:300px"><div style="flex-basis:50px;flex-grow:1">a</div><div style="flex-basis:50px;flex-grow:1">b</div></div>"#,
@@ -5609,6 +5631,53 @@ fn flatten_display_contents(doc: &Document, styles: &[ComputedStyle]) -> Option<
     Some(flat)
 }
 
+/// Text directly inside a flex or grid container forms an anonymous item.
+/// Returns a copy of the document where each such run is wrapped in a new
+/// anonymous block element (ids past the original nodes, with the text's
+/// inherited style, blockified), or None when there is nothing to wrap.
+/// The text nodes keep their ids.
+fn wrap_flex_grid_text(doc: &Document, styles: &[ComputedStyle]) -> Option<(Document, Vec<ComputedStyle>)> {
+    let is_container = |id: NodeId| {
+        matches!(doc.nodes.get(id).map(|n| &n.kind), Some(NodeKind::Element { .. }))
+            && styles.get(id).is_some_and(|s| {
+                matches!(s.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+            })
+    };
+    let is_text_run = |id: NodeId| {
+        matches!(doc.nodes.get(id).map(|n| &n.kind), Some(NodeKind::Text(text)) if !text.trim().is_empty())
+    };
+    let targets: Vec<NodeId> = (0..doc.nodes.len())
+        .filter(|&id| is_container(id) && doc.nodes[id].children.iter().any(|&c| is_text_run(c)))
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    let mut flat = doc.clone();
+    let mut new_styles = styles.to_vec();
+    new_styles.resize(doc.nodes.len(), ComputedStyle::initial());
+    for container in targets {
+        let children = doc.nodes[container].children.clone();
+        let mut rebuilt = Vec::with_capacity(children.len());
+        for child in children {
+            if !is_text_run(child) {
+                rebuilt.push(child);
+                continue;
+            }
+            let wrapper = flat.create(NodeKind::Element { tag: "kiln-anonymous".into() }, Vec::new());
+            let mut style = new_styles.get(child).cloned().unwrap_or_else(ComputedStyle::initial);
+            style.display = Display::Block;
+            new_styles.resize(wrapper, ComputedStyle::initial());
+            new_styles.push(style);
+            flat.nodes[wrapper].parent = Some(container);
+            flat.nodes[wrapper].children = vec![child];
+            flat.nodes[child].parent = Some(wrapper);
+            rebuilt.push(wrapper);
+        }
+        flat.nodes[container].children = rebuilt;
+    }
+    Some((flat, new_styles))
+}
+
 /// Lay out a document, treating supported `<img>` nodes as atomic replaced boxes.
 pub fn layout_document_with_images(
     doc: &Document,
@@ -5620,6 +5689,11 @@ pub fn layout_document_with_images(
     MEASURE_CACHE.with(|cache| cache.borrow_mut().clear());
     let flattened = flatten_display_contents(doc, styles);
     let doc = flattened.as_ref().unwrap_or(doc);
+    let anonymous = wrap_flex_grid_text(doc, styles);
+    let (doc, styles) = match &anonymous {
+        Some((doc, styles)) => (doc, styles.as_slice()),
+        None => (doc, styles),
+    };
     let width = viewport_width.max(0.0);
     let page_margin = 0.0;
     let root_style = styles
