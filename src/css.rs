@@ -1035,6 +1035,80 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<(String, String)> {
     hints
 }
 
+/// A translation length: px plus a fraction of the box's own size.
+fn parse_translate_length(value: &str, em: f32) -> Option<(f32, f32)> {
+    let value = value.trim();
+    if is_math_function(value) {
+        return eval_math(value, em, 16.0).map(|v| (v.px, v.fraction));
+    }
+    if let Some(percent) = value.strip_suffix('%') {
+        return percent.trim().parse::<f32>().ok().filter(|p| p.is_finite()).map(|p| (0.0, p / 100.0));
+    }
+    if value == "0" {
+        return Some((0.0, 0.0));
+    }
+    parse_length(value, em, 16.0).filter(|v| v.is_finite()).map(|v| (v, 0.0))
+}
+
+/// Reads the translation of a transform list, ignoring rotation and
+/// non-zero scales (which Kiln does not render). Returns the translation
+/// and whether a zero scale collapses the box.
+fn parse_transform(value: &str, em: f32) -> ([f32; 4], bool) {
+    let mut out = [0.0f32; 4];
+    let mut collapsed = false;
+    let mut rest = value.trim();
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open].trim().to_ascii_lowercase();
+        let Some(close) = matching_paren(rest, open) else { break };
+        let args: Vec<String> = split_top(&rest[open + 1..close], ',').into_iter().map(|a| a.trim().to_string()).collect();
+        let length = |i: usize| args.get(i).and_then(|a| parse_translate_length(a, em));
+        let number = |i: usize| args.get(i).and_then(|a| a.parse::<f32>().ok());
+        match name.as_str() {
+            "translate" | "translate3d" => {
+                if let Some((px, f)) = length(0) {
+                    out[0] += px;
+                    out[1] += f;
+                }
+                if let Some((px, f)) = length(1) {
+                    out[2] += px;
+                    out[3] += f;
+                }
+            }
+            "translatex" => {
+                if let Some((px, f)) = length(0) {
+                    out[0] += px;
+                    out[1] += f;
+                }
+            }
+            "translatey" => {
+                if let Some((px, f)) = length(0) {
+                    out[2] += px;
+                    out[3] += f;
+                }
+            }
+            "scale" | "scale3d" | "scalex" | "scaley" => {
+                if (0..args.len().min(2)).any(|i| number(i) == Some(0.0)) {
+                    collapsed = true;
+                }
+            }
+            "matrix" => {
+                if args.len() == 6 {
+                    if number(0) == Some(0.0) && number(3) == Some(0.0) && number(1) == Some(0.0) {
+                        collapsed = true;
+                    }
+                    if let (Some(x), Some(y)) = (number(4), number(5)) {
+                        out[0] += x;
+                        out[2] += y;
+                    }
+                }
+            }
+            _ => {}
+        }
+        rest = rest[close + 1..].trim_start();
+    }
+    (out, collapsed)
+}
+
 /// `aspect-ratio`: `16 / 9`, `1.5`, or `auto 4/3` (the ratio is used).
 fn parse_aspect_ratio(value: &str) -> Option<f32> {
     let value = value.trim().to_ascii_lowercase();
@@ -1382,13 +1456,8 @@ fn is_valid_declaration(name: &str, value: &str) -> bool {
                 .iter()
                 .all(|value| parse_border_style(value).is_some())
         }),
-        "font-family" => {
-            parse_font_family(value).is_some()
-                || matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "initial" | "inherit" | "unset"
-                )
-        }
+        // Any family list is valid; unknown families fall back at use time.
+        "font-family" => value.split(',').all(|family| !family.trim().is_empty()),
         "font-size" => parse_font_size(value, None).is_some(),
         "font-weight" => parse_weight(value).is_some(),
         "font-style" => parse_font_style(value).is_some(),
@@ -1466,6 +1535,35 @@ fn apply_winners(
             "separate" | "initial" => style.border_collapse = false,
             "inherit" | "unset" => style.border_collapse = parent.is_some_and(|p| p.border_collapse),
             _ => {}
+        }
+    }
+    if let Some(x) = get(w, "transform") {
+        let (translate, collapsed) = parse_transform(x, style.font_size);
+        style.translate = translate;
+        if collapsed {
+            // scale(0) and similar make the box invisible.
+            style.opacity = 0.0;
+        }
+    }
+    if let Some(x) = get(w, "translate") {
+        let parts = split_ws_top(x);
+        if !x.trim().eq_ignore_ascii_case("none") {
+            let first = parts.first().and_then(|v| parse_translate_length(v, style.font_size));
+            let second = parts.get(1).and_then(|v| parse_translate_length(v, style.font_size));
+            if let Some((px, fraction)) = first {
+                style.translate[0] += px;
+                style.translate[1] += fraction;
+            }
+            if let Some((px, fraction)) = second {
+                style.translate[2] += px;
+                style.translate[3] += fraction;
+            }
+        }
+    }
+    if let Some(x) = get(w, "scale") {
+        let collapsed = split_ws_top(x).iter().any(|v| v.trim().parse::<f32>().is_ok_and(|n| n == 0.0));
+        if collapsed {
+            style.opacity = 0.0;
         }
     }
     if let Some(x) = get(w, "z-index") {
@@ -1884,6 +1982,14 @@ fn apply_winners(
             style.text_transform = v;
         }
     }
+    if let Some(x) = get(w, "font-family") {
+        let first = x.split(',').next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+        if first.starts_with("material icons") || first.starts_with("material symbols") {
+            style.text_transform = TextTransform::IconLigatures;
+        } else if style.text_transform == TextTransform::IconLigatures {
+            style.text_transform = TextTransform::None;
+        }
+    }
     if let Some(x) = get(w, "text-decoration-line") {
         if let Some(v) = parse_text_decoration(x) {
             style.text_decoration = v;
@@ -2194,6 +2300,26 @@ fn ua_rules() -> Vec<Rule> {
             "display:block;margin:1em 0;white-space:pre",
         ),
         ("script,style,head,template,noscript", "display:none"),
+        (
+            "area,base,basefont,datalist,link,meta,noembed,noframes,param,rp,title",
+            "display:none",
+        ),
+        ("[hidden],input[type=hidden i],audio:not([controls])", "display:none"),
+        // Popovers start closed; closed <details> shows only its summary.
+        ("[popover]", "display:none"),
+        ("details:not([open])>:not(summary)", "display:none"),
+        ("blockquote,figure", "margin:1em 40px"),
+        ("dl", "margin:1em 0"),
+        ("ul ul,ol ol,ul ol,ol ul", "margin-top:0;margin-bottom:0"),
+        ("address", "font-style:italic"),
+        ("small,sub,sup", "font-size:.83em"),
+        ("big", "font-size:1.2em"),
+        ("u,ins", "text-decoration:underline"),
+        ("s,strike,del", "text-decoration:line-through"),
+        ("mark", "background-color:#ff0;color:#000"),
+        ("kbd,samp,tt", "font-family:monospace"),
+        ("legend,caption", "display:block"),
+        ("caption", "text-align:center"),
     ] {
         for ss in parse_selector_list(s) {
             v.push(Rule {
@@ -6140,6 +6266,14 @@ fn parse_font_family(value: &str) -> Option<FontFamily> {
                     | "noto serif"
                     | "dejavu serif"
                     | "liberation serif"
+                    | "palatino"
+                    | "palatino linotype"
+                    | "book antiqua"
+                    | "cambria"
+                    | "garamond"
+                    | "baskerville"
+                    | "charter"
+                    | "iowan old style"
             )
         {
             return Some(FontFamily::Serif);
@@ -6147,7 +6281,15 @@ fn parse_font_family(value: &str) -> Option<FontFamily> {
         if matches!(
             family.as_str(),
             "monospace" | "ui-monospace" | "courier" | "courier new"
-        ) {
+        ) || family.ends_with(" mono")
+            || family.contains("monospace")
+            || matches!(
+                family.as_str(),
+                "consolas" | "menlo" | "monaco" | "sfmono-regular" | "sf mono" | "fira code"
+                    | "source code pro" | "lucida console" | "andale mono" | "inconsolata"
+                    | "cascadia code" | "jetbrains mono"
+            )
+        {
             return Some(FontFamily::Monospace);
         }
         if matches!(

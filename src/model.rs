@@ -679,12 +679,16 @@ pub enum TextTransform {
     Capitalize,
     Uppercase,
     Lowercase,
+    /// Text set in a ligature icon font (Material Icons/Symbols), which
+    /// Kiln cannot shape: the ligature names would show as words.
+    IconLigatures,
 }
 
 impl TextTransform {
     pub fn apply(self, text: &str) -> String {
         match self {
             Self::None => text.to_string(),
+            Self::IconLigatures => String::new(),
             Self::Uppercase => text.to_uppercase(),
             Self::Lowercase => text.to_lowercase(),
             Self::Capitalize => {
@@ -830,6 +834,9 @@ pub struct ComputedStyle {
     pub height_percent: Option<f32>,
     /// `z-index` (None = auto).
     pub z_index: Option<i32>,
+    /// Net translation from `transform` / `translate`:
+    /// [x px, x fraction of own width, y px, y fraction of own height].
+    pub translate: [f32; 4],
     pub mask_size: BackgroundSize,
     pub mask_position: ObjectPosition,
     pub mask_repeat: (bool, bool),
@@ -939,6 +946,7 @@ impl ComputedStyle {
             aspect_ratio: None,
             height_percent: None,
             z_index: None,
+            translate: [0.0; 4],
             mask_size: BackgroundSize::Auto,
             mask_position: ObjectPosition {
                 x: ObjectPositionValue::Percent(0.0),

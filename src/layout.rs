@@ -285,6 +285,14 @@ fn apply_positions(
         }
         Position::Static | Position::Sticky => {}
     }
+    let [tx, tx_fraction, ty, ty_fraction] = node.style.translate;
+    if tx != 0.0 || tx_fraction != 0.0 || ty != 0.0 || ty_fraction != 0.0 {
+        let dx = tx + tx_fraction * node.rect.width;
+        let dy = ty + ty_fraction * node.rect.height;
+        if dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0) {
+            shift_subtree(node, dx, dy);
+        }
+    }
     let child_positioned_containing = if node.style.position == Position::Static {
         positioned_containing
     } else {
