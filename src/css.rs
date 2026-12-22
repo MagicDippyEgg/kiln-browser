@@ -8,7 +8,7 @@
 
 use crate::model::{
     AlignContent, AlignItems, BackgroundLength, BackgroundSize, BorderStyle, BoxSizing,
-    ComputedStyle, CornerRadius, Display,
+    ComputedStyle, CornerRadius, Display, VerticalAlign,
     Document, FlexDirection, FlexWrap, FontFamily, FontStyle, GradientStop, GridAutoFlow,
     GridPlacement, GridTrackBreadth, InsetValue, JustifyContent, LineHeight, LinearGradient,
     Clear, Float, NodeId, NodeKind, ObjectFit, ObjectPosition, ObjectPositionValue, Overflow,
@@ -164,7 +164,10 @@ pub fn compute_styles(doc: &Document) -> Vec<ComputedStyle> {
 
 pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<ComputedStyle> {
     let mut rules = ua_rules();
-    let mut order = rules.len();
+    // Presentational attribute hints sit between the UA sheet and author
+    // styles (HTML §15.1).
+    let hint_order = rules.len();
+    let mut order = rules.len() + 1;
     let mut custom_properties: Vec<
         Option<std::rc::Rc<std::collections::HashMap<String, std::sync::Arc<str>>>>,
     > = vec![None; doc.nodes.len()];
@@ -190,6 +193,9 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
         let mut style = inherited_style(inherited.as_ref());
         let mut winners: std::collections::HashMap<String, Winner> =
             std::collections::HashMap::new();
+        for (name, value) in presentational_hints(doc, id) {
+            consider(&mut winners, &name, &value, false, false, (0, 0, 0), hint_order);
+        }
         let element_scope = element_shadow_scope(doc, id);
         index.candidates(doc, id, &mut candidates);
         for rule in candidates.iter().map(|&i| &rules[i]) {
@@ -891,6 +897,144 @@ fn noscript_style_blocks(raw: &str) -> Vec<String> {
     blocks
 }
 
+/// CSS equivalents of presentational HTML attributes (bgcolor, align,
+/// valign, width, cellpadding, <font color>, ...).
+fn presentational_hints(doc: &Document, id: NodeId) -> Vec<(String, String)> {
+    let Some(tag) = doc.tag_name(id) else { return Vec::new() };
+    let tag = tag.to_ascii_lowercase();
+    let node = &doc.nodes[id];
+    if node.attrs.is_empty() && !matches!(tag.as_str(), "td" | "th") {
+        return Vec::new();
+    }
+    let mut hints = Vec::new();
+    let attr = |name: &str| doc.attr(id, name).map(str::trim).filter(|v| !v.is_empty());
+    let length = |value: &str| -> Option<String> {
+        if let Some(percent) = value.strip_suffix('%') {
+            percent.trim().parse::<f32>().ok().map(|p| format!("{p}%"))
+        } else {
+            value.parse::<f32>().ok().filter(|v| *v >= 0.0).map(|v| format!("{v}px"))
+        }
+    };
+    let color = |value: &str| -> String {
+        // Legacy color attributes allow hex digits without the '#'.
+        if value.len() == 6 && value.chars().all(|c| c.is_ascii_hexdigit()) {
+            format!("#{value}")
+        } else {
+            value.to_string()
+        }
+    };
+    if let Some(bg) = attr("bgcolor") {
+        hints.push(("background-color".into(), color(bg)));
+    }
+    if let Some(bg) = attr("background").filter(|_| matches!(tag.as_str(), "body" | "table" | "td" | "th")) {
+        hints.push(("background-image".into(), format!("url(\"{bg}\")")));
+    }
+    match tag.as_str() {
+        "body" => {
+            if let Some(text) = attr("text") {
+                hints.push(("color".into(), color(text)));
+            }
+        }
+        "font" => {
+            if let Some(c) = attr("color") {
+                hints.push(("color".into(), color(c)));
+            }
+            if let Some(size) = attr("size") {
+                let level = if let Some(rel) = size.strip_prefix('+') {
+                    rel.parse::<i32>().ok().map(|n| 3 + n)
+                } else if let Some(rel) = size.strip_prefix('-') {
+                    rel.parse::<i32>().ok().map(|n| 3 - n)
+                } else {
+                    size.parse::<i32>().ok()
+                };
+                if let Some(level) = level {
+                    let px = [10, 13, 16, 18, 24, 32, 48][(level.clamp(1, 7) - 1) as usize];
+                    hints.push(("font-size".into(), format!("{px}px")));
+                }
+            }
+        }
+        "table" => {
+            if let Some(align) = attr("align") {
+                match align.to_ascii_lowercase().as_str() {
+                    "center" => {
+                        hints.push(("margin-left".into(), "auto".into()));
+                        hints.push(("margin-right".into(), "auto".into()));
+                    }
+                    "left" | "right" => hints.push(("float".into(), align.to_ascii_lowercase())),
+                    _ => {}
+                }
+            }
+            if let Some(spacing) = attr("cellspacing").and_then(length) {
+                hints.push(("border-spacing".into(), spacing));
+            }
+            if let Some(border) = attr("border").and_then(|b| b.parse::<f32>().ok()).filter(|b| *b > 0.0) {
+                hints.push(("border".into(), format!("{border}px outset #808080")));
+            }
+            if let Some(height) = attr("height").and_then(length) {
+                hints.push(("height".into(), height));
+            }
+        }
+        "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => {
+            if let Some(align) = attr("align") {
+                hints.push(("text-align".into(), align.to_ascii_lowercase()));
+            }
+            if let Some(valign) = attr("valign") {
+                hints.push(("vertical-align".into(), valign.to_ascii_lowercase()));
+            }
+            if matches!(tag.as_str(), "td" | "th") {
+                if let Some(width) = attr("width").and_then(length) {
+                    hints.push(("width".into(), width));
+                }
+                if let Some(height) = attr("height").and_then(length) {
+                    hints.push(("height".into(), height));
+                }
+                if attr("nowrap").is_some() || doc.attr(id, "nowrap").is_some() {
+                    hints.push(("white-space".into(), "nowrap".into()));
+                }
+                // cellpadding / border come from the nearest table.
+                let mut ancestor = node.parent;
+                for _ in 0..8 {
+                    let Some(a) = ancestor else { break };
+                    if doc.tag_name(a).is_some_and(|t| t.eq_ignore_ascii_case("table")) {
+                        if let Some(padding) = doc.attr(a, "cellpadding").and_then(|p| length(p.trim())) {
+                            hints.push(("padding".into(), padding));
+                        }
+                        if doc
+                            .attr(a, "border")
+                            .and_then(|b| b.trim().parse::<f32>().ok())
+                            .is_some_and(|b| b > 0.0)
+                        {
+                            hints.push(("border".into(), "1px inset #808080".into()));
+                        }
+                        break;
+                    }
+                    ancestor = doc.nodes[a].parent;
+                }
+            }
+        }
+        "img" | "object" => {
+            if let Some(align) = attr("align") {
+                let align = align.to_ascii_lowercase();
+                if align == "left" || align == "right" {
+                    hints.push(("float".into(), align));
+                }
+            }
+        }
+        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            if let Some(align) = attr("align") {
+                hints.push(("text-align".into(), align.to_ascii_lowercase()));
+            }
+        }
+        "hr" => {
+            if let Some(width) = attr("width").and_then(length) {
+                hints.push(("width".into(), width));
+            }
+        }
+        _ => {}
+    }
+    hints
+}
+
 /// The shadow tree an element belongs to (0 for the document tree).
 fn element_shadow_scope(doc: &Document, id: NodeId) -> u32 {
     doc.attr(id, crate::html::SHADOW_SCOPE_ATTR)
@@ -975,6 +1119,8 @@ fn inherited_style(parent: Option<&ComputedStyle>) -> ComputedStyle {
         s.white_space = p.white_space;
         s.text_transform = p.text_transform;
         s.propagated_text_decoration = p.propagated_text_decoration;
+        s.border_spacing = p.border_spacing;
+        s.border_collapse = p.border_collapse;
     }
     s
 }
@@ -1276,6 +1422,34 @@ fn apply_winners(
             "initial" | "unset" => Position::Static,
             "inherit" => parent.map_or(Position::Static, |parent| parent.position),
             _ => parse_position(x).unwrap_or(Position::Static),
+        };
+    }
+    if let Some(x) = get(w, "border-spacing") {
+        let first = x.split_whitespace().next().unwrap_or("");
+        match first.to_ascii_lowercase().as_str() {
+            "inherit" | "unset" => style.border_spacing = parent.map_or(0.0, |p| p.border_spacing),
+            "initial" => style.border_spacing = 0.0,
+            _ => {
+                if let Some(v) = parse_length(first, style.font_size, 16.0) {
+                    style.border_spacing = v.max(0.0);
+                }
+            }
+        }
+    }
+    if let Some(x) = get(w, "border-collapse") {
+        match x.trim().to_ascii_lowercase().as_str() {
+            "collapse" => style.border_collapse = true,
+            "separate" | "initial" => style.border_collapse = false,
+            "inherit" | "unset" => style.border_collapse = parent.is_some_and(|p| p.border_collapse),
+            _ => {}
+        }
+    }
+    if let Some(x) = get(w, "vertical-align") {
+        style.vertical_align = match x.trim().to_ascii_lowercase().as_str() {
+            "top" | "text-top" => VerticalAlign::Top,
+            "middle" => VerticalAlign::Middle,
+            "bottom" | "text-bottom" => VerticalAlign::Bottom,
+            _ => VerticalAlign::Baseline,
         };
     }
     if let Some(x) = get(w, "visibility") {
@@ -1930,6 +2104,14 @@ fn ua_rules() -> Vec<Rule> {
         ("dd", "display:block;margin-left:40px"),
         ("a", "color:#0000ee;text-decoration:underline"),
         ("b,strong,th", "font-weight:700"),
+        ("table", "display:table;border-spacing:2px"),
+        ("td,th", "padding:1px;vertical-align:middle"),
+        ("th", "text-align:center"),
+        ("center", "display:block;text-align:center"),
+        // <center> centers block-level tables (like -webkit-center), but
+        // legacy tables do not inherit its text alignment.
+        ("center>table", "margin-left:auto;margin-right:auto"),
+        ("center table", "text-align:left"),
         ("i,em,cite,dfn,var", "font-style:italic"),
         ("pre,listing,code", "font-family:monospace"),
         (

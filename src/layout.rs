@@ -3495,7 +3495,28 @@ impl<'a> Flow<'a> {
                 - style.margin[3].max(0.0)
                 - horizontal_decoration(&style),
         );
-        let requested_width = used_content_width(&style, available, available_content);
+        // An auto-width table shrinks to fit its columns (capped at the
+        // available width) unless the presentational width attribute says
+        // otherwise.
+        let auto_width = matches!(style.width, Width::Auto);
+        let attribute_width = if auto_width {
+            self.doc.attr(id, "width").and_then(|value| {
+                let value = value.trim();
+                match value.strip_suffix('%') {
+                    Some(percent) => percent
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .map(|p| safe_geometry(available_content * (p / 100.0).clamp(0.0, 1.0))),
+                    None => value.parse::<f32>().ok().map(|px| safe_geometry(px.max(0.0))),
+                }
+            })
+        } else {
+            None
+        };
+        let shrink_to_fit = auto_width && attribute_width.is_none();
+        let requested_width = attribute_width
+            .unwrap_or_else(|| used_content_width(&style, available, available_content));
 
         let mut groups: Vec<TableRowGroup> = Vec::new();
         let table_children = self
@@ -3545,6 +3566,7 @@ impl<'a> Flow<'a> {
 
         let mut column_minimums: Vec<f32> = Vec::new();
         let mut column_preferred: Vec<f32> = Vec::new();
+        let mut column_fixed: Vec<bool> = Vec::new();
         let mut spanning_requirements = Vec::new();
         for group in &groups {
             for &row in &group.rows {
@@ -3555,10 +3577,16 @@ impl<'a> Flow<'a> {
                     let cell_style = self.style(placement.node);
                     let (minimum, preferred) =
                         self.cell_width_requirements(placement.node, requested_width, &cell_style);
+                    column_fixed.resize(column_minimums.len(), false);
                     if placement.column_span == 1 {
                         let column = placement.column;
                         column_minimums[column] = column_minimums[column].max(minimum);
                         column_preferred[column] = column_preferred[column].max(preferred);
+                        if !matches!(cell_style.width, Width::Auto)
+                            || html_dimension(self.doc, placement.node, "width").is_some()
+                        {
+                            column_fixed[column] = true;
+                        }
                     } else {
                         spanning_requirements.push((
                             placement.column,
@@ -3596,36 +3624,62 @@ impl<'a> Flow<'a> {
                 .map(|(preferred, minimum)| (preferred - minimum).max(0.0))
                 .sum(),
         );
-        let content_width = safe_geometry(requested_width.max(minimum_total));
-        let free_width = (content_width - minimum_total).max(0.0);
+        let preferred_total = minimum_total + preferred_extra;
+        // Separated borders put `border-spacing` around every cell.
+        let spacing = if style.border_collapse { 0.0 } else { safe_geometry(style.border_spacing) };
+        let spacing_total = if column_count > 0 { spacing * (column_count + 1) as f32 } else { 0.0 };
+        let columns_target = if shrink_to_fit {
+            preferred_total.min(requested_width - spacing_total).max(minimum_total)
+        } else {
+            (requested_width - spacing_total).max(minimum_total)
+        };
+        let content_width = safe_geometry(columns_target + spacing_total);
+        let free_width = (columns_target - minimum_total).max(0.0);
         let preferred_allocation = free_width.min(preferred_extra);
         let preferred_scale = if preferred_extra > 0.0 {
             preferred_allocation / preferred_extra
         } else {
             0.0
         };
-        let equal_extra = if column_count > 0 {
-            (free_width - preferred_allocation) / column_count as f32
-        } else {
-            0.0
+        // Width beyond every column's preferred size goes to the auto-width
+        // columns, in proportion to their preferred widths (all columns
+        // share it equally only when every column has a fixed width).
+        column_fixed.resize(column_count, false);
+        let surplus = free_width - preferred_allocation;
+        let auto_columns: Vec<usize> = (0..column_count).filter(|&c| !column_fixed[c]).collect();
+        let auto_preferred: f32 = auto_columns.iter().map(|&c| column_preferred[c]).sum();
+        let surplus_share = |column: usize| -> f32 {
+            if column_count == 0 || surplus <= 0.0 {
+                0.0
+            } else if auto_columns.is_empty() {
+                surplus / column_count as f32
+            } else if column_fixed[column] {
+                0.0
+            } else if auto_preferred > 0.0 {
+                surplus * column_preferred[column] / auto_preferred
+            } else {
+                surplus / auto_columns.len() as f32
+            }
         };
         let column_widths: Vec<f32> = column_minimums
             .iter()
             .zip(&column_preferred)
-            .map(|(minimum, preferred)| {
+            .enumerate()
+            .map(|(column, (minimum, preferred))| {
                 let preferred_delta = (preferred - minimum).max(0.0);
-                safe_geometry(minimum + preferred_delta * preferred_scale + equal_extra)
+                safe_geometry(minimum + preferred_delta * preferred_scale + surplus_share(column))
             })
             .collect();
         let mut column_offsets = Vec::with_capacity(column_count);
-        let mut offset = 0.0;
+        let mut offset = spacing;
         for &column_width in &column_widths {
             column_offsets.push(offset);
-            offset = safe_geometry(offset + column_width);
+            offset = safe_geometry(offset + column_width + spacing);
         }
 
         let mut children = Vec::new();
-        let mut cursor_y = content_y;
+        let has_rows = groups.iter().any(|group| !group.rows.is_empty());
+        let mut cursor_y = content_y + if has_rows { spacing } else { 0.0 };
         for group in groups {
             let group_y = cursor_y;
             let mut row_boxes = Vec::new();
@@ -3640,7 +3694,8 @@ impl<'a> Flow<'a> {
                         continue;
                     };
                     let span_end = (column + placement.column_span).min(column_widths.len());
-                    let column_width = column_widths[column..span_end].iter().sum::<f32>();
+                    let column_width = column_widths[column..span_end].iter().sum::<f32>()
+                        + spacing * (span_end - column).saturating_sub(1) as f32;
                     let cell_style = self.style(placement.node);
                     let horizontal_extras = cell_style.padding[1].max(0.0)
                         + cell_style.padding[3].max(0.0)
@@ -3684,6 +3739,25 @@ impl<'a> Flow<'a> {
                     cell_boxes.push(cell_box);
                 }
                 row_height = safe_geometry(row_height);
+                // Cells fill the row; their content sits per vertical-align
+                // (table cells default to middle).
+                for cell in &mut cell_boxes {
+                    let slack = row_height - cell.rect.height;
+                    if slack <= 0.0 {
+                        continue;
+                    }
+                    let dy = match cell.style.vertical_align {
+                        crate::model::VerticalAlign::Middle => slack * 0.5,
+                        crate::model::VerticalAlign::Bottom => slack,
+                        _ => 0.0,
+                    };
+                    if dy > 0.0 {
+                        for child in &mut cell.children {
+                            Self::shift_box(child, 0.0, dy);
+                        }
+                    }
+                    cell.rect.height = row_height;
+                }
                 row_boxes.push(LayoutBox {
                     node: row,
                     rect: Rect {
@@ -3698,7 +3772,7 @@ impl<'a> Flow<'a> {
                     link: inherited_link.clone(),
                     children: cell_boxes,
                 });
-                cursor_y = safe_geometry(cursor_y + row_height);
+                cursor_y = safe_geometry(cursor_y + row_height + spacing);
             }
             let group_height = (cursor_y - group_y).max(0.0);
             if let Some(section) = group.node {
@@ -3735,7 +3809,7 @@ impl<'a> Flow<'a> {
             + style.border_width[2].max(0.0);
         self.x = node_x;
         self.y = node_y;
-        LayoutBox {
+        let mut table_box = LayoutBox {
             node: id,
             rect: Rect {
                 x: node_x,
@@ -3748,7 +3822,19 @@ impl<'a> Flow<'a> {
             control: None,
             link: inherited_link,
             children,
+        };
+        // Auto horizontal margins center (or push) the table in its line.
+        let (auto_left, auto_right) = (table_box.style.margin_auto[3], table_box.style.margin_auto[1]);
+        if auto_left {
+            let free = available
+                - outer_width
+                - table_box.style.margin[1].max(0.0) * (!auto_right) as u8 as f32;
+            if free > 0.0 {
+                let dx = if auto_right { free * 0.5 } else { free };
+                Self::shift_box(&mut table_box, dx, 0.0);
+            }
         }
+        table_box
     }
 
     fn block_node_normal(
@@ -4430,7 +4516,8 @@ mod tests {
         let first = find_node(&tree, rows[0]).unwrap();
         let second = find_node(&tree, rows[1]).unwrap();
         assert!(first.rect.height > second.rect.height);
-        assert!((second.rect.y - (first.rect.y + first.rect.height)).abs() < 0.01);
+        // Rows are separated by the default 2px border-spacing.
+        assert!((second.rect.y - (first.rect.y + first.rect.height) - 2.0).abs() < 0.01);
     }
 
     #[test]
@@ -4887,7 +4974,24 @@ mod tests {
         assert_eq!(by_id("block").rect.width, 400.0);
         assert_eq!(by_id("grid").rect.width, 370.0);
         assert_eq!(by_id("item").rect.width, 200.0);
-        assert_eq!(by_id("table").rect.width, 400.0);
+        // An auto-width table shrinks to fit its content (CSS 2.1 §17.5.2).
+        let table = by_id("table").rect.width;
+        assert!(table > 30.0 && table < 100.0, "table width {table}");
+    }
+
+    #[test]
+    fn table_width_attribute_and_fixed_columns_keep_their_size() {
+        let doc = crate::html::parse(
+            r#"<style>body{margin:0}td{padding:0}</style><table width="50%" cellspacing="0"><tr><td style="width:18px">a</td><td>title text</td></tr></table>"#,
+        );
+        let styles = crate::css::compute_styles(&doc);
+        let font = crate::paint::load_default_font().unwrap();
+        let tree = layout_document(&doc, &styles, 400.0, &font);
+        let table = find_node(&tree, doc.elements_by_tag("table")[0]).unwrap();
+        assert!((table.rect.width - 200.0).abs() < 4.5, "table width {}", table.rect.width);
+        let cells = doc.elements_by_tag("td");
+        let fixed = find_node(&tree, cells[0]).unwrap();
+        assert!(fixed.rect.width < 30.0, "fixed column grew to {}", fixed.rect.width);
     }
 
     #[test]

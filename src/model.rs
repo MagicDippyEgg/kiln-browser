@@ -564,6 +564,14 @@ impl Width {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerticalAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoxSizing {
     ContentBox,
     BorderBox,
@@ -796,6 +804,12 @@ pub struct ComputedStyle {
     /// `display: contents`: the element generates no box; its children
     /// are laid out as children of its parent. (`display` reads Inline.)
     pub display_contents: bool,
+    /// Gap between table cells (`border-spacing`, first value; inherited).
+    pub border_spacing: f32,
+    /// `border-collapse: collapse` (inherited): no spacing between cells.
+    pub border_collapse: bool,
+    /// Vertical alignment; Kiln uses it for table cells.
+    pub vertical_align: VerticalAlign,
     pub mask_size: BackgroundSize,
     pub mask_position: ObjectPosition,
     pub mask_repeat: (bool, bool),
@@ -896,6 +910,9 @@ impl ComputedStyle {
             mask_image: None,
             clipped_away: false,
             display_contents: false,
+            border_spacing: 0.0,
+            border_collapse: false,
+            vertical_align: VerticalAlign::Baseline,
             mask_size: BackgroundSize::Auto,
             mask_position: ObjectPosition {
                 x: ObjectPositionValue::Percent(0.0),
