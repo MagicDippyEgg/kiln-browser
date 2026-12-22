@@ -41,7 +41,7 @@ const CSS_LIMIT: usize = 1024 * 1024;
 const SCRIPT_FETCH_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 const SCRIPT_FETCH_TOTAL_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_PAGE_SCRIPT_FETCHES: usize = 12;
-const MAX_PAGE_BACKGROUND_IMAGES: usize = 48;
+const MAX_PAGE_BACKGROUND_IMAGES: usize = 96;
 const MAX_PAGE_INLINE_SVGS: usize = 200;
 const MAX_PAGE_IMAGES: usize = 32;
 const MAX_PAGE_STYLESHEETS: usize = 6;
@@ -1310,17 +1310,22 @@ fn load_images_with_styles(
     // CSS background images, keyed separately from <img> entries.
     if let Some(styles) = styles {
         let mut backgrounds = 0usize;
-        for (id, style) in styles.iter().enumerate() {
-            let Some(src) = style.background_image.as_deref() else {
-                continue;
-            };
+        let layers = styles.iter().enumerate().flat_map(|(id, style)| {
+            [
+                style.background_image.as_deref().map(|src| (id, src, crate::image::background_key(id))),
+                style.mask_image.as_deref().map(|src| (id, src, crate::image::mask_key(id))),
+            ]
+            .into_iter()
+            .flatten()
+        });
+        for (id, src, key_id) in layers {
+            let style = &styles[id];
             if style.display == crate::model::Display::None || inside_template(doc, id) {
                 continue;
             }
             if backgrounds >= MAX_PAGE_BACKGROUND_IMAGES {
                 break;
             }
-            let key_id = crate::image::background_key(id);
             images.insert(key_id, None);
             let Some(target) = resolve_subresource_url(&base, src) else {
                 continue;

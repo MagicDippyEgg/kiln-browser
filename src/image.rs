@@ -48,6 +48,13 @@ pub fn background_key(id: NodeId) -> NodeId {
     id | BACKGROUND_KEY_BIT
 }
 
+pub const MASK_KEY_BIT: usize = 1 << (usize::BITS - 3);
+
+/// Key for an element's CSS mask image in the page's `ImageMap`.
+pub fn mask_key(id: NodeId) -> NodeId {
+    id | MASK_KEY_BIT
+}
+
 /// Decode one static image after applying independent format, dimension, pixel, and output-size caps.
 pub fn decode_static(
     bytes: &[u8],

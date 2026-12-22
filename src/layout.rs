@@ -2241,11 +2241,21 @@ impl<'a> Flow<'a> {
         content_width: f32,
         forced: ComputedStyle,
     ) -> LayoutBox {
-        if self.is_img(child)
-        {
+        if self.is_img(child) {
             self.image_node(child, inherited_link, content_width, Some(forced), false)
         } else {
-            self.block_node_normal(child, inherited_link, content_width, Some(forced))
+            // A flex item can itself be a flex, grid or table container.
+            let mut forced = forced;
+            if forced.display == Display::InlineFlex {
+                forced.display = Display::Flex;
+            }
+            if matches!(forced.display, Display::Flex | Display::Grid | Display::InlineGrid)
+                || self.tag_is(child, "table")
+            {
+                self.block_node_with_style(child, inherited_link, content_width, forced)
+            } else {
+                self.block_node_normal(child, inherited_link, content_width, Some(forced))
+            }
         }
     }
 
@@ -2785,18 +2795,7 @@ impl<'a> Flow<'a> {
                     }
                 }
             }
-            let mut item = if self.is_img(child)
-            {
-                self.image_node(
-                    child,
-                    inherited_link.clone(),
-                    content_width,
-                    Some(forced),
-                    false,
-                )
-            } else {
-                self.block_node_normal(child, inherited_link.clone(), content_width, Some(forced))
-            };
+            let mut item = self.flex_item_box(child, inherited_link.clone(), content_width, forced);
             let cross_size = if horizontal {
                 item.rect.height
             } else {
@@ -3767,19 +3766,16 @@ impl<'a> Flow<'a> {
         if let Some(min_height) = style.min_height {
             specified_height = specified_height.max(height_to_content_size(&style, min_height));
         }
-        let clip_content = style.max_height.is_some()
-            && !matches!(style.overflow_y, crate::model::Overflow::Visible);
-        let content_height = if clip_content || style.max_height.is_some_and(|m| height_to_content_size(&style, m) < content_height) && !matches!(style.overflow_y, crate::model::Overflow::Visible) {
-            specified_height
-        } else {
-            content_height
-        };
+        // The box takes its used height (specified or content, clamped by
+        // min/max-height); taller content overflows, and `overflow` decides
+        // whether that overflow is painted.
+        let content_height = specified_height;
         let outer_width = content_width
             + style.padding[1].max(0.0)
             + style.padding[3].max(0.0)
             + style.border_width[1].max(0.0)
             + style.border_width[3].max(0.0);
-        let outer_height = specified_height.max(content_height)
+        let outer_height = content_height
             + style.padding[0].max(0.0)
             + style.padding[2].max(0.0)
             + style.border_width[0].max(0.0)
@@ -5138,7 +5134,9 @@ mod tests {
         let item = find_node(&tree, divs[1]).unwrap();
         assert!((item.rect.x - grid.rect.x - 130.0).abs() < 0.01);
         assert!(
-            (item.rect.y - grid.rect.y - 40.0).abs() < 0.01,
+            // Row is centered at 30px; the 10px-tall item is centered in the
+            // 40px row (its taller text overflows): 30 + 15.
+            (item.rect.y - grid.rect.y - 45.0).abs() < 0.01,
             "grid y={}, item y={}, item height={}, grid height={}",
             grid.rect.y,
             item.rect.y,

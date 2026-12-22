@@ -885,6 +885,7 @@ fn is_valid_declaration(name: &str, value: &str) -> bool {
         }
         "background-size" | "background-position" | "background-repeat" | "background-attachment"
         | "background-origin" | "background-clip" => true,
+        "mask-image" | "mask-size" | "mask-position" | "mask-repeat" | "mask" | "clip" => true,
         "background" => {
             is_css_color_value(value)
                 || parse_linear_gradient(value, 0x000000).is_some()
@@ -1211,6 +1212,43 @@ fn apply_winners(
                 style.background_gradient = parse_linear_gradient(&layer, style.color);
                 style.background_image = first_background_layer_image(x);
             }
+        }
+    }
+    // Masks: `-webkit-` prefixed names are normalized to the standard ones
+    // when declarations are parsed.
+    if let Some(x) = get(w, "mask") {
+        if let Some(parts) = parse_background_shorthand(x) {
+            style.mask_image = parts.image.as_deref().and_then(css_url_token);
+            if let Some(v) = parts.position.as_deref().and_then(|v| parse_background_position(v, style.font_size)) {
+                style.mask_position = v;
+            }
+            if let Some(v) = parts.size.as_deref().and_then(|v| parse_background_size(v, style.font_size)) {
+                style.mask_size = v;
+            }
+            if let Some(v) = parts.repeat.as_deref().and_then(parse_background_repeat) {
+                style.mask_repeat = v;
+            }
+        }
+    }
+    if let Some(x) = get(w, "clip") {
+        style.clipped_away = clip_rect_hides(x);
+    }
+    if let Some(x) = get(w, "mask-image") {
+        style.mask_image = first_background_layer_image(x);
+    }
+    if let Some(x) = get(w, "mask-size") {
+        if let Some(v) = parse_background_size(&first_background_layer(x), style.font_size) {
+            style.mask_size = v;
+        }
+    }
+    if let Some(x) = get(w, "mask-position") {
+        if let Some(v) = parse_background_position(&first_background_layer(x), style.font_size) {
+            style.mask_position = v;
+        }
+    }
+    if let Some(x) = get(w, "mask-repeat") {
+        if let Some(v) = parse_background_repeat(&first_background_layer(x)) {
+            style.mask_repeat = v;
         }
     }
     if let Some(x) = get(w, "background-size") {
@@ -2029,7 +2067,12 @@ fn parse_declarations(s: &str) -> Vec<Declaration> {
             let n = if raw_name.starts_with("--") {
                 raw_name.to_string()
             } else {
-                raw_name.to_ascii_lowercase()
+                let lower = raw_name.to_ascii_lowercase();
+                // Treat the widely used prefixed mask properties as standard.
+                match lower.strip_prefix("-webkit-") {
+                    Some(rest) if rest == "mask" || rest.starts_with("mask-") => rest.to_string(),
+                    _ => lower,
+                }
             };
             let (v, important) = strip_important(v.trim());
             if n.is_empty() || (v.is_empty() && !n.starts_with("--")) {
@@ -4356,6 +4399,25 @@ fn parse_object_fit(s: &str) -> Option<ObjectFit> {
         "none" => Some(ObjectFit::None),
         "scale-down" => Some(ObjectFit::ScaleDown),
         _ => None,
+    }
+}
+
+/// True for `clip: rect(t, r, b, l)` values that leave a box of at most one
+/// pixel, as screen-reader-only utility classes use.
+fn clip_rect_hides(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    let Some(inner) = lower.strip_prefix("rect(").and_then(|v| v.strip_suffix(')')) else {
+        return false;
+    };
+    let parts: Vec<f32> = inner
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .map(|p| if p == "auto" { None } else { parse_length(p, 16.0, 16.0) })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    match parts.as_slice() {
+        [top, right, bottom, left] => (right - left) <= 1.0 && (bottom - top) <= 1.0,
+        _ => false,
     }
 }
 

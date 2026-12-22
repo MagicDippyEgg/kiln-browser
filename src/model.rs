@@ -754,6 +754,15 @@ pub struct ComputedStyle {
     pub background_position: ObjectPosition,
     /// (repeat-x, repeat-y)
     pub background_repeat: (bool, bool),
+    /// `mask-image: url(...)`; the element's background shows through the
+    /// mask's alpha (commonly used for single-color icons).
+    pub mask_image: Option<String>,
+    /// `clip: rect(...)` on a positioned element that leaves at most one
+    /// pixel visible (the common "visually hidden" pattern).
+    pub clipped_away: bool,
+    pub mask_size: BackgroundSize,
+    pub mask_position: ObjectPosition,
+    pub mask_repeat: (bool, bool),
     /// Paint opacity for this element and its rendered subtree; it is not inherited.
     pub opacity: f32,
     pub object_fit: ObjectFit,
@@ -848,6 +857,14 @@ impl ComputedStyle {
                 y: ObjectPositionValue::Percent(0.0),
             },
             background_repeat: (true, true),
+            mask_image: None,
+            clipped_away: false,
+            mask_size: BackgroundSize::Auto,
+            mask_position: ObjectPosition {
+                x: ObjectPositionValue::Percent(0.0),
+                y: ObjectPositionValue::Percent(0.0),
+            },
+            mask_repeat: (true, true),
             opacity: 1.0,
             object_fit: ObjectFit::Fill,
             object_position: ObjectPosition::CENTER,

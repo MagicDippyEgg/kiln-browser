@@ -905,7 +905,7 @@ fn paint_box_uncomposited(
     images: &ImageMap,
     clip: Clip,
 ) {
-    if node.style.display == Display::None {
+    if node.style.display == Display::None || node.style.clipped_away {
         return;
     }
     if !clip.valid() {
@@ -957,17 +957,55 @@ fn paint_box_uncomposited(
         }
         return;
     }
-    if let Some(bg) = node.style.background {
-        fill_rounded(frame, visible, r, radii, bg);
-    }
-    if node.control.is_none() {
-        if let Some(gradient) = &node.style.background_gradient {
-            fill_rounded_gradient(frame, visible, r, radii, gradient);
+    if node.style.mask_image.is_some() {
+        // A masked element (typically an icon) shows its background color
+        // through the mask's alpha. If the mask is unavailable, paint nothing
+        // rather than a solid block.
+        if let (Some(Some(mask)), Some(bg)) = (
+            images.get(&crate::image::mask_key(node.node)),
+            node.style.background,
+        ) {
+            paint_image_layer(
+                frame,
+                mask,
+                r,
+                &node.style,
+                LayerGeometry {
+                    size: node.style.mask_size,
+                    position: node.style.mask_position,
+                    repeat: node.style.mask_repeat,
+                },
+                visible,
+                radii,
+                Some(bg),
+            );
         }
-    }
-    if node.style.background_image.is_some() {
-        if let Some(Some(image)) = images.get(&crate::image::background_key(node.node)) {
-            paint_background_image(frame, image, r, &node.style, visible, radii);
+    } else {
+        if let Some(bg) = node.style.background {
+            fill_rounded(frame, visible, r, radii, bg);
+        }
+        if node.control.is_none() {
+            if let Some(gradient) = &node.style.background_gradient {
+                fill_rounded_gradient(frame, visible, r, radii, gradient);
+            }
+        }
+        if node.style.background_image.is_some() {
+            if let Some(Some(image)) = images.get(&crate::image::background_key(node.node)) {
+                paint_image_layer(
+                    frame,
+                    image,
+                    r,
+                    &node.style,
+                    LayerGeometry {
+                        size: node.style.background_size,
+                        position: node.style.background_position,
+                        repeat: node.style.background_repeat,
+                    },
+                    visible,
+                    radii,
+                    None,
+                );
+            }
         }
     }
     if let Some(control) = &node.control {
@@ -1389,15 +1427,25 @@ fn background_tile_size(image: &DecodedImage, area: Rect, size: BackgroundSize) 
     }
 }
 
-/// Paint a CSS background image: positioned in the padding box, tiled per
-/// `background-repeat`, clipped to the border box (and its rounded corners).
-fn paint_background_image(
+struct LayerGeometry {
+    size: BackgroundSize,
+    position: ObjectPosition,
+    repeat: (bool, bool),
+}
+
+/// Paint a CSS background (or mask) image layer: positioned in the padding
+/// box, tiled per its repeat, clipped to the border box and rounded corners.
+/// With `tint`, the image is used as an alpha mask for that color.
+#[allow(clippy::too_many_arguments)]
+fn paint_image_layer(
     frame: &mut Frame,
     image: &DecodedImage,
     border_box: Rect,
     style: &ComputedStyle,
+    layer: LayerGeometry,
     clip: Clip,
     radii: CornerRadii,
+    tint: Option<u32>,
 ) {
     if image.width == 0 || image.height == 0 || image.rgba.len() < (image.width * image.height * 4) as usize {
         return;
@@ -1409,17 +1457,17 @@ fn paint_background_image(
         width: (border_box.width - bw[1].max(0.0) - bw[3].max(0.0)).max(0.0),
         height: (border_box.height - bw[0].max(0.0) - bw[2].max(0.0)).max(0.0),
     };
-    let (tw, th) = background_tile_size(image, area, style.background_size);
+    let (tw, th) = background_tile_size(image, area, layer.size);
     if !(tw.is_finite() && th.is_finite()) || tw < 0.5 || th < 0.5 {
         return;
     }
     let ox = area.x
-        + match style.background_position.x {
+        + match layer.position.x {
             ObjectPositionValue::Percent(p) => (area.width - tw) * p,
             ObjectPositionValue::LengthPx(v) => v,
         };
     let oy = area.y
-        + match style.background_position.y {
+        + match layer.position.y {
             ObjectPositionValue::Percent(p) => (area.height - th) * p,
             ObjectPositionValue::LengthPx(v) => v,
         };
@@ -1427,7 +1475,8 @@ fn paint_background_image(
     if !paint.valid() {
         return;
     }
-    let (repeat_x, repeat_y) = style.background_repeat;
+    let (repeat_x, repeat_y) = layer.repeat;
+    let tint_alpha = tint.map(css_color_alpha);
     let radii = normalize_corner_radii(border_box, radii);
     let rounded = radii.iter().any(|corner| corner[0] > 0.0 && corner[1] > 0.0);
     let (iw, ih) = (image.width as usize, image.height as usize);
@@ -1452,13 +1501,21 @@ fn paint_background_image(
             }
             let sx = ((u / tw * iw as f32) as usize).min(iw - 1);
             let i = (sy * iw + sx) * 4;
-            let alpha = image.rgba[i + 3];
+            let mut alpha = image.rgba[i + 3];
             if alpha == 0 {
                 continue;
             }
-            let source = ((image.rgba[i] as u32) << 16)
-                | ((image.rgba[i + 1] as u32) << 8)
-                | image.rgba[i + 2] as u32;
+            let source = match (tint, tint_alpha) {
+                (Some(c), Some(a)) => {
+                    alpha = ((alpha as u32 * a as u32) / 255) as u8;
+                    color(c)
+                }
+                _ => {
+                    ((image.rgba[i] as u32) << 16)
+                        | ((image.rgba[i + 1] as u32) << 8)
+                        | image.rgba[i + 2] as u32
+                }
+            };
             if let Some(px) = frame.pixels.get_mut(row + x as usize) {
                 *px = blend(*px, source, alpha);
             }
