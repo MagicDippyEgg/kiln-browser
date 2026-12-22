@@ -300,6 +300,11 @@ fn apply_positions(
     };
     let child_relative_containing = padding_box(node);
     for child in &mut node.children {
+        // Fragments of this same element (alt-text words, line pieces)
+        // already moved with it.
+        if child.node == node.node {
+            continue;
+        }
         apply_positions(
             child,
             child_positioned_containing,

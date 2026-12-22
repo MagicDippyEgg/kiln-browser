@@ -1209,9 +1209,16 @@ fn picture_source_for_image(
         if doc.tag_name(child) != Some("source") {
             continue;
         }
-        let Some(candidate_set) = doc.attr(child, "srcset") else {
+        let Some(candidate_set) = doc
+            .attr(child, "srcset")
+            .filter(|set| !is_lazy_placeholder(set))
+            .or_else(|| doc.attr(child, "data-srcset"))
+        else {
             continue;
         };
+        if is_lazy_placeholder(candidate_set) {
+            continue;
+        }
         if doc
             .attr(child, "media")
             .is_some_and(|media| !css::media_query_list_matches(media, viewport_width))
@@ -1234,6 +1241,81 @@ fn picture_source_for_image(
         }
     }
     None
+}
+
+/// A lazy-loading placeholder: a data: URI too small to be real content
+/// (typically a 1x1 GIF), or an about:blank-style stand-in.
+fn is_lazy_placeholder(value: &str) -> bool {
+    let value = value.trim();
+    let lower = value.get(..value.len().min(64)).unwrap_or("").to_ascii_lowercase();
+    (lower.starts_with("data:") && value.len() < 200 && !lower.starts_with("data:image/svg"))
+        || lower == "about:blank"
+        || lower == "#"
+}
+
+/// Decodes a `data:` URL into its bytes and media type.
+fn decode_data_url(url: &str) -> Option<(Vec<u8>, Option<String>)> {
+    const MAX_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
+    let rest = url.trim();
+    let rest = rest.get(5..)?;
+    let (meta, data) = rest.split_once(',')?;
+    if data.len() > MAX_DATA_URL_BYTES {
+        return None;
+    }
+    let mut parts = meta.split(';');
+    let mime = parts
+        .next()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty());
+    let base64 = meta.split(';').any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    let bytes = if base64 {
+        let mut out = Vec::with_capacity(data.len() * 3 / 4);
+        let mut buffer = 0u32;
+        let mut bits = 0u32;
+        let decoded = percent_decode(data);
+        for c in decoded.iter().copied() {
+            let value = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                b'=' => break,
+                c if c.is_ascii_whitespace() => continue,
+                _ => return None,
+            };
+            buffer = (buffer << 6) | value as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buffer >> bits) as u8);
+                buffer &= (1 << bits) - 1;
+            }
+        }
+        out
+    } else {
+        percent_decode(data)
+    };
+    Some((bytes, mime))
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 
 fn picture_type_is_supported(value: &str) -> bool {
@@ -1298,17 +1380,46 @@ fn load_images_with_styles(
         if index >= MAX_PAGE_IMAGES {
             continue;
         }
-        let source = picture_source_for_image(doc, id, viewport_width).or_else(|| {
-            srcset::select_image_source(
-                doc.attr(id, "src"),
-                doc.attr(id, "srcset"),
-                doc.attr(id, "sizes"),
-                viewport_width,
+        // Lazy loaders keep the real URL in data-* attributes and a tiny
+        // placeholder (or nothing) in src until script swaps them.
+        let lazy_attr = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|name| doc.attr(id, name))
+                .filter(|v| !v.trim().is_empty() && !is_lazy_placeholder(v))
+        };
+        let src_attr = doc.attr(id, "src").filter(|v| !v.trim().is_empty() && !is_lazy_placeholder(v));
+        let srcset_attr = doc.attr(id, "srcset").filter(|v| !v.trim().is_empty() && !is_lazy_placeholder(v));
+        let (src_attr, srcset_attr) = if src_attr.is_none() && srcset_attr.is_none() {
+            (
+                lazy_attr(&["data-src", "data-lazy-src", "data-original", "data-url", "data-lazy"])
+                    .or_else(|| doc.attr(id, "src")),
+                lazy_attr(&["data-srcset", "data-lazy-srcset"]),
             )
+        } else {
+            (src_attr.or_else(|| doc.attr(id, "src")), srcset_attr)
+        };
+        let source = picture_source_for_image(doc, id, viewport_width).or_else(|| {
+            srcset::select_image_source(src_attr, srcset_attr, doc.attr(id, "sizes"), viewport_width)
         });
         let Some(src) = source else {
             continue;
         };
+        if src.trim_start().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+            let decoded = decode_data_url(&src).and_then(|(bytes, mime)| {
+                crate::image::decode_static(
+                    &bytes,
+                    mime.as_deref(),
+                    MAX_PAGE_DECODED_IMAGE_BYTES.saturating_sub(decoded_bytes),
+                )
+                .ok()
+            });
+            if let Some(asset) = &decoded {
+                decoded_bytes = decoded_bytes.saturating_add(asset.rgba.len());
+            }
+            images.insert(id, decoded.map(Arc::new));
+            continue;
+        }
         let Ok(mut target) = base.join(&src) else {
             continue;
         };
@@ -1362,6 +1473,22 @@ fn load_images_with_styles(
                 break;
             }
             images.insert(key_id, None);
+            if src.trim_start().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+                let decoded = decode_data_url(src).and_then(|(bytes, mime)| {
+                    crate::image::decode_static(
+                        &bytes,
+                        mime.as_deref(),
+                        MAX_PAGE_DECODED_IMAGE_BYTES.saturating_sub(decoded_bytes),
+                    )
+                    .ok()
+                });
+                if let Some(asset) = &decoded {
+                    decoded_bytes = decoded_bytes.saturating_add(asset.rgba.len());
+                }
+                backgrounds += 1;
+                images.insert(key_id, decoded.map(Arc::new));
+                continue;
+            }
             let Some(target) = resolve_subresource_url(&base, src) else {
                 continue;
             };
@@ -2612,6 +2739,18 @@ mod tests {
         );
         let image_id = document.elements_by_tag("img")[0];
         assert_eq!(picture_source_for_image(&document, image_id, 800.0), None);
+    }
+
+    #[test]
+    fn data_urls_decode_base64_and_percent_encoding() {
+        let (bytes, mime) = decode_data_url("data:text/plain;base64,aGVsbG8=").unwrap();
+        assert_eq!(bytes, b"hello");
+        assert_eq!(mime.as_deref(), Some("text/plain"));
+        let (bytes, mime) = decode_data_url("data:image/svg+xml,%3Csvg%3E").unwrap();
+        assert_eq!(bytes, b"<svg>");
+        assert_eq!(mime.as_deref(), Some("image/svg+xml"));
+        assert!(is_lazy_placeholder("data:image/gif;base64,R0lGODlhAQABAAAAACw="));
+        assert!(!is_lazy_placeholder("/real/image.jpg"));
     }
 
     #[test]
