@@ -1732,9 +1732,14 @@ impl<'a> Flow<'a> {
         let asset: Option<&DecodedImage> = self.images.get(&id).and_then(|entry| entry.as_deref());
         let css_width = resolve_style_width(&style, available);
         let css_height = resolve_style_height(&style);
-        let attr_width =
-            html_dimension(self.doc, id, "width").map(|width| width_to_content_size(&style, width));
+        // An <svg>'s width/height attributes reach layout through the
+        // cascade as presentation hints.
+        let is_svg = self.tag_is(id, "svg");
+        let attr_width = html_dimension(self.doc, id, "width")
+            .filter(|_| !is_svg)
+            .map(|width| width_to_content_size(&style, width));
         let attr_height = html_dimension(self.doc, id, "height")
+            .filter(|_| !is_svg)
             .map(|height| height_to_content_size(&style, height));
         let mut content_width = css_width.or(attr_width);
         let mut content_height = css_height.or(attr_height);

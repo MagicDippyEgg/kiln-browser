@@ -1737,13 +1737,10 @@ fn load_images_inner(
                 crate::model::Width::Px(v) if v > 0.0 => Some(v),
                 _ => None,
             };
-            let attr_px = |name: &str| {
-                doc.attr(id, name)
-                    .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
-                    .filter(|v| v.is_finite() && *v > 0.0)
-            };
-            let width = css_px(style.width).or_else(|| attr_px("width"));
-            let height = style.height.filter(|h| *h > 0.0).or_else(|| attr_px("height"));
+            // width/height attributes arrive through the cascade as
+            // presentation hints, so author CSS (even `width: auto`) wins.
+            let width = css_px(style.width);
+            let height = style.height.filter(|h| *h > 0.0);
             let markup = svg::serialize_inline(doc, id, style.color);
             let target = match (width, height) {
                 (None, None) => None,
@@ -1943,6 +1940,37 @@ fn batch_url(batch: &[(usize, String, bool)], link: usize) -> &str {
 
 /// Inline a stylesheet's leading `@import` rules (two levels deep at most)
 /// and make its `url()` references absolute against the sheet's own URL.
+/// Byte offset of the `;` ending a CSS statement, skipping semicolons inside
+/// strings and parentheses (`@import url('…wght@400;700…');`).
+fn css_statement_end(css: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut depth = 0usize;
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' {
+                    i += 1;
+                } else if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b';' if depth == 0 => return Some(i),
+                b'{' => return None,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
 fn resolve_css_imports(css: &str, sheet_url: &Url, https_only: bool, depth: usize) -> String {
     let mut imported = String::new();
     let mut rest = css.trim_start_matches('\u{feff}');
@@ -1972,7 +2000,7 @@ fn resolve_css_imports(css: &str, sheet_url: &Url, https_only: bool, depth: usiz
         if !lower.starts_with("@import") {
             break;
         }
-        let Some(end) = trimmed.find(';') else { break };
+        let Some(end) = css_statement_end(trimmed) else { break };
         let rule = trimmed[7..end].trim();
         rest = &trimmed[end + 1..];
         let (target, media) = if let Some(url) = rule
@@ -4266,6 +4294,15 @@ mod tests {
         let y = rect.y.round() as usize;
         assert_eq!(frame.pixels[y * frame.width + x], 0x00ff_0000);
         assert_eq!(frame.pixels[y * frame.width + x + 2], 0x0000_00ff);
+    }
+
+    #[test]
+    fn css_statement_end_skips_semicolons_in_urls() {
+        let css = "@import url('https://f.test/css2?family=A:wght@400;700&display=swap');\n:root{--a:1}";
+        let end = css_statement_end(css).unwrap();
+        assert!(css[end + 1..].trim_start().starts_with(":root"));
+        assert_eq!(css_statement_end("@import \"a;b.css\" screen;x"), Some(24));
+        assert_eq!(css_statement_end(".a{b:c}"), None);
     }
 
     #[test]

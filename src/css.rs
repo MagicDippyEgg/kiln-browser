@@ -332,7 +332,7 @@ pub fn compute_styles_for_viewport(doc: &Document, viewport_width: f32) -> Vec<C
             }
         }
         apply_winners(&mut style, &resolved_winners, inherited.as_ref());
-        if doc.tag_name(id) == Some("template") {
+        if doc.tag_name(id) == Some("template") || hidden_by_closed_details(doc, id) {
             style.display = Display::None;
         }
         let inherited_decoration = inherited.as_ref().map_or(TextDecoration::NONE, |parent| {
@@ -1054,6 +1054,15 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<(String, String)> {
         hints.push(("background-image".into(), format!("url(\"{bg}\")")));
     }
     match tag.as_str() {
+        // SVG width/height are presentation attributes: author CSS (even
+        // `width: auto`) overrides them.
+        "svg" => {
+            for name in ["width", "height"] {
+                if let Some(value) = attr(name).map(|v| v.trim_end_matches("px")).and_then(length) {
+                    hints.push((name.into(), value));
+                }
+            }
+        }
         "body" => {
             if let Some(text) = attr("text") {
                 hints.push(("color".into(), color(text)));
@@ -2476,6 +2485,23 @@ fn apply_box_value(x: &str, dst: &mut [f32; 4], base: f32) {
     }
 }
 
+/// A closed `<details>` renders only its first `<summary>`; author styles
+/// cannot reveal the rest (browsers hide it in the element's shadow tree).
+fn hidden_by_closed_details(doc: &Document, id: NodeId) -> bool {
+    let Some(parent) = doc.nodes[id].parent else { return false };
+    if !doc.tag_name(parent).is_some_and(|tag| tag.eq_ignore_ascii_case("details"))
+        || doc.attr(parent, "open").is_some()
+    {
+        return false;
+    }
+    let first_summary = doc.nodes[parent]
+        .children
+        .iter()
+        .copied()
+        .find(|&child| doc.tag_name(child).is_some_and(|tag| tag.eq_ignore_ascii_case("summary")));
+    first_summary != Some(id)
+}
+
 /// `KILN_DEBUG_STYLE=<substring>` prints the cascade winners of elements
 /// whose label `parent-tag parent-id#id>tag.classes` contains it.
 fn debug_style_needle() -> Option<&'static String> {
@@ -2795,7 +2821,9 @@ fn next_css_delimiter(source: &str, start: usize) -> Option<(usize, u8)> {
                 escaped = false;
             } else if byte == b'\\' {
                 escaped = true;
-            } else if byte == quote {
+            } else if byte == quote || byte == b'\n' {
+                // An unescaped newline ends a bad string, so a stray quote
+                // cannot swallow the rest of the stylesheet.
                 quote = 0;
             }
             continue;
@@ -2831,7 +2859,9 @@ fn matching_css_brace(source: &str, open: usize) -> Option<usize> {
                 escaped = false;
             } else if byte == b'\\' {
                 escaped = true;
-            } else if byte == quote {
+            } else if byte == quote || byte == b'\n' {
+                // An unescaped newline ends a bad string, so a stray quote
+                // cannot swallow the rest of the stylesheet.
                 quote = 0;
             }
             continue;
@@ -10706,6 +10736,28 @@ mod grid_tests {
             assert_eq!(styles[p].margin[0], 5.0);
             assert_eq!(styles[p].padding[0], 5.0);
         }
+    }
+
+    #[test]
+    fn unterminated_string_ends_at_newline() {
+        let doc = crate::html::parse(
+            "<style>700&display=swap');\n.x{color:#00f}.a{color:#f00}</style><p class=a>x</p>",
+        );
+        let styles = compute_styles(&doc);
+        let p = doc.elements_by_tag("p")[0];
+        assert_eq!(styles[p].color, 0x00ff_0000);
+    }
+
+    #[test]
+    fn closed_details_hides_content_despite_author_display() {
+        let doc = crate::html::parse(
+            "<style>.flex{display:flex}</style><details><summary>s</summary><section class=flex>x</section></details><details open><summary>s</summary><section class=flex id=o>y</section></details>",
+        );
+        let styles = compute_styles(&doc);
+        let sections = doc.elements_by_tag("section");
+        assert_eq!(styles[sections[0]].display, Display::None);
+        assert_eq!(styles[sections[1]].display, Display::Flex);
+        assert_ne!(styles[doc.elements_by_tag("summary")[0]].display, Display::None);
     }
 
     #[test]
