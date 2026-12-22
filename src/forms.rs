@@ -303,6 +303,7 @@ fn normalize_line_breaks(value: &str) -> String {
 /// resolved against `current_url`; an omitted action submits to the current
 /// URL. The action's query is replaced by the serialized entries while its
 /// fragment is retained.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn construct_get_target(
     document: &Document,
     form: NodeId,
@@ -594,6 +595,7 @@ fn valid_web_url(value: &str) -> bool {
 
 /// Build a GET navigation or a bounded URL-encoded POST request using the
 /// document URL as both the actual page URL and the relative-URL base.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn construct_submission(
     document: &Document,
     form: NodeId,
@@ -701,6 +703,7 @@ pub fn construct_submission_with_base(
 }
 
 /// Alternate descriptive name for callers that prefer URL-oriented wording.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn construct_get_url(
     document: &Document,
     form: NodeId,

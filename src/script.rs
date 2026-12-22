@@ -10,6 +10,7 @@ use rquickjs::{
     JsLifetime, Object, Result as JsResult, Runtime, Value,
 };
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -1970,8 +1971,8 @@ fn drain_pending_jobs(
 
 fn eval_source(
     ctx: &Ctx<'_>,
-    script_started: &Cell<Instant>,
-    active_script_limit: &Cell<Duration>,
+    script_started: &SyncCell<Instant>,
+    active_script_limit: &SyncCell<Duration>,
     script_id: NodeId,
     source: &str,
     script_limit: Duration,
@@ -2071,12 +2072,31 @@ pub struct BrowserFetchResponse {
 
 type FetchHandler = Rc<RefCell<dyn FnMut(&str) -> Result<BrowserFetchResponse, String>>>;
 
+/// A `Copy` value shared with the QuickJS interrupt handler, which must be `Send`
+/// so a whole page (script runtime included) can be built on a loader thread.
+pub(crate) struct SyncCell<T: Copy>(std::sync::Mutex<T>);
+
+impl<T: Copy> SyncCell<T> {
+    fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+    fn get(&self) -> T {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn set(&self, value: T) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = value;
+    }
+    fn replace(&self, value: T) -> T {
+        std::mem::replace(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()), value)
+    }
+}
+
 pub struct PageScript {
     // Keep Context before Runtime so the context is dropped before its owning runtime.
     context: Context,
     _runtime: Runtime,
-    script_started: Rc<Cell<Instant>>,
-    active_script_limit: Rc<Cell<Duration>>,
+    script_started: Arc<SyncCell<Instant>>,
+    active_script_limit: Arc<SyncCell<Duration>>,
 }
 
 impl PageScript {
@@ -2104,10 +2124,10 @@ impl PageScript {
         let runtime = Runtime::new().map_err(|err| format!("runtime: {err}"))?;
         runtime.set_memory_limit(MEMORY_LIMIT);
         runtime.set_max_stack_size(STACK_LIMIT);
-        let script_started = Rc::new(Cell::new(Instant::now()));
-        let active_script_limit = Rc::new(Cell::new(SCRIPT_LIMIT));
-        let interrupt_clock = Rc::clone(&script_started);
-        let interrupt_limit = Rc::clone(&active_script_limit);
+        let script_started = Arc::new(SyncCell::new(Instant::now()));
+        let active_script_limit = Arc::new(SyncCell::new(SCRIPT_LIMIT));
+        let interrupt_clock = Arc::clone(&script_started);
+        let interrupt_limit = Arc::clone(&active_script_limit);
         runtime.set_interrupt_handler(Some(Box::new(move || {
             interrupt_clock.get().elapsed() >= interrupt_limit.get()
         })));
@@ -3141,8 +3161,8 @@ impl PageScript {
                 } else {
                     SCRIPT_LIMIT
                 };
-                let script_started = Rc::clone(&self.script_started);
-                let active_script_limit = Rc::clone(&self.active_script_limit);
+                let script_started = Arc::clone(&self.script_started);
+                let active_script_limit = Arc::clone(&self.active_script_limit);
                 let _active_document = ActiveDocumentGuard::install(doc);
                 let requested = self.context.with(|ctx| {
                     eval_source(
@@ -3182,8 +3202,8 @@ impl PageScript {
             scripts.truncate(MAX_SCRIPT_COUNT);
         }
         let _active_document = ActiveDocumentGuard::install(doc);
-        let script_started = Rc::clone(&self.script_started);
-        let active_script_limit = Rc::clone(&self.active_script_limit);
+        let script_started = Arc::clone(&self.script_started);
+        let active_script_limit = Arc::clone(&self.active_script_limit);
         let mut total_source_bytes = 0usize;
         let mut external_count = 0usize;
         let mut deferred_sources = Vec::new();

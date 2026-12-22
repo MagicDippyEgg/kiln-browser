@@ -8,6 +8,7 @@ mod layout;
 mod location_api;
 mod model;
 mod paint;
+mod shell;
 mod srcset;
 mod url_api;
 
@@ -23,9 +24,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
-const WIDTH: usize = 1080;
-const HEIGHT: usize = 760;
-const CHROME: usize = 54;
+/// Width of the page viewport, kept current by the shell so DOM-event relayouts
+/// triggered from shared helpers use the live window width.
+static VIEWPORT_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1280);
+
+fn viewport_width() -> f32 {
+    VIEWPORT_WIDTH.load(std::sync::atomic::Ordering::Relaxed) as f32
+}
+
+fn set_viewport_width(width: usize) {
+    VIEWPORT_WIDTH.store(width.max(1) as u32, std::sync::atomic::Ordering::Relaxed);
+}
 const FETCH_LIMIT: usize = 8 * 1024 * 1024;
 const CSS_LIMIT: usize = 1024 * 1024;
 const SCRIPT_FETCH_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
@@ -75,177 +84,10 @@ enum FocusTarget {
     Element(usize),
 }
 
-#[derive(Clone, Default)]
-struct InputQueue {
-    characters: Rc<RefCell<Vec<char>>>,
-    enter_pressed: Rc<RefCell<bool>>,
-}
-
-impl InputQueue {
-    fn take_characters(&self) -> Vec<char> {
-        std::mem::take(&mut *self.characters.borrow_mut())
-    }
-
-    fn take_enter_press(&self) -> bool {
-        std::mem::replace(&mut *self.enter_pressed.borrow_mut(), false)
-    }
-}
-
-struct BrowserInputCallback {
-    queue: InputQueue,
-    ctrl_down: bool,
-    alt_down: bool,
-    super_down: bool,
-}
-
-impl BrowserInputCallback {
-    fn new(queue: InputQueue) -> Self {
-        Self {
-            queue,
-            ctrl_down: false,
-            alt_down: false,
-            super_down: false,
-        }
-    }
-}
-
-impl InputCallback for BrowserInputCallback {
-    fn add_char(&mut self, codepoint: u32) {
-        if self.ctrl_down || self.alt_down || self.super_down {
-            return;
-        }
-        let Some(character) = char::from_u32(codepoint).filter(|ch| !ch.is_control()) else {
-            return;
-        };
-        let mut characters = self.queue.characters.borrow_mut();
-        if characters.len() < MAX_USER_INPUT_BYTES {
-            characters.push(character);
-        }
-    }
-
-    fn set_key_state(&mut self, key: Key, is_down: bool) {
-        match key {
-            Key::LeftCtrl | Key::RightCtrl => self.ctrl_down = is_down,
-            Key::LeftAlt | Key::RightAlt => self.alt_down = is_down,
-            Key::LeftSuper | Key::RightSuper => self.super_down = is_down,
-            _ => {}
-        }
-        if key == Key::Enter && is_down {
-            *self.queue.enter_pressed.borrow_mut() = true;
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HistoryKeyAction {
-    Back,
-    Forward,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BrowserShortcutAction {
-    FocusAddress,
-    Reload,
-    Back,
-    Forward,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 enum LinkActivation {
     Navigate(String),
     ScrollTo(f32),
-}
-
-fn history_key_action(key: Key, alt_down: bool) -> Option<HistoryKeyAction> {
-    if !alt_down {
-        return None;
-    }
-    match key {
-        Key::Left => Some(HistoryKeyAction::Back),
-        Key::Right => Some(HistoryKeyAction::Forward),
-        _ => None,
-    }
-}
-
-fn browser_shortcut_action(
-    key: Key,
-    ctrl_down: bool,
-    alt_down: bool,
-) -> Option<BrowserShortcutAction> {
-    let focus_address = (key == Key::F6 && !ctrl_down && !alt_down)
-        || (key == Key::L && ctrl_down && !alt_down)
-        || (key == Key::D && alt_down && !ctrl_down);
-    let reload =
-        (key == Key::F5 && !ctrl_down && !alt_down) || (key == Key::R && ctrl_down && !alt_down);
-    if focus_address {
-        Some(BrowserShortcutAction::FocusAddress)
-    } else if reload {
-        Some(BrowserShortcutAction::Reload)
-    } else if !ctrl_down {
-        history_key_action(key, alt_down).map(|action| match action {
-            HistoryKeyAction::Back => BrowserShortcutAction::Back,
-            HistoryKeyAction::Forward => BrowserShortcutAction::Forward,
-        })
-    } else {
-        None
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AddressInputAction {
-    Continue,
-    Submit,
-    Exit,
-}
-
-fn edit_address_input(
-    key: Key,
-    ctrl_down: bool,
-    address: &mut String,
-    selected: &mut bool,
-) -> AddressInputAction {
-    if key == Key::Enter {
-        return AddressInputAction::Submit;
-    }
-    if key == Key::Escape {
-        return AddressInputAction::Exit;
-    }
-    if key == Key::Backspace {
-        if *selected {
-            address.clear();
-        } else {
-            address.pop();
-        }
-        *selected = false;
-    } else if ctrl_down {
-        if key == Key::A {
-            *selected = true;
-        }
-    }
-    AddressInputAction::Continue
-}
-
-fn append_address_character(ch: char, address: &mut String, selected: &mut bool) -> bool {
-    if ch.is_control() {
-        return false;
-    }
-    if *selected {
-        address.clear();
-        *selected = false;
-    }
-    if address.len() + ch.len_utf8() > MAX_USER_INPUT_BYTES {
-        return false;
-    }
-    address.push(ch);
-    true
-}
-
-fn page_scroll_edge_target(key: Key, document_height: f32, viewport_height: f32) -> Option<f32> {
-    match key {
-        Key::Home => Some(0.0),
-        Key::End => Some((document_height - viewport_height).max(0.0)),
-        _ => None,
-    }
 }
 
 fn main() {
@@ -276,6 +118,20 @@ fn main() {
         }
         return;
     }
+    if args.first().map(String::as_str) == Some("--shot") {
+        let font = match paint::load_default_font() {
+            Ok(font) => font,
+            Err(err) => {
+                eprintln!("Kiln could not start: {err}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(err) = shell::run_script(&args[1..], font) {
+            eprintln!("Kiln script failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some("--check-url") {
         let address = args.get(1).map(String::as_str).unwrap_or("");
         let font = match paint::load_default_font() {
@@ -299,11 +155,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let start = args
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "https://example.com".to_string());
-    if let Err(err) = run_browser(start, font) {
+    let start = args.first().cloned().unwrap_or_default();
+    if let Err(err) = shell::run_browser(start, font) {
         eprintln!("Kiln could not start: {err}");
         std::process::exit(1);
     }
@@ -356,671 +209,6 @@ fn run_check(path: &str) -> Result<(), String> {
         "PASS: parsed {} DOM nodes; executed {} inline JS action(s), skipped {}; loaded {} stylesheet(s) and {} image(s); laid out page height {:.0}px; rendered {} visible RGB pixels; link and text present",
         doc.nodes.len(), scripts.executed, scripts.skipped, sheets_loaded, loaded_images, tree.rect.height, frame.pixels.iter().filter(|&&c| c != 0x00ff_ffff).count()
     );
-    Ok(())
-}
-
-fn run_browser(start: String, font: Font) -> Result<(), String> {
-    let mut window = Window::new(
-        "Kiln Browser — original renderer prototype",
-        WIDTH,
-        HEIGHT,
-        WindowOptions {
-            resize: false,
-            ..WindowOptions::default()
-        },
-    )
-    .map_err(|e| format!("window creation failed: {e}"))?;
-    window.set_target_fps(60);
-    let input_queue = InputQueue::default();
-    window.set_input_callback(Box::new(BrowserInputCallback::new(input_queue.clone())));
-
-    let mut address = normalize_input(&start);
-    let mut focus = None::<FocusTarget>;
-    let mut address_selected = false;
-    let mut dirty_input = false;
-    let mut status = "Handmade HTML/CSS renderer · limited JavaScript support".to_string();
-    let page = load_page(&address, WIDTH as f32, &font);
-    if let Ok(ref loaded) = page {
-        address = loaded.url.clone();
-        status = loaded.status.clone();
-    }
-    let mut page = page.ok();
-    let mut history = page
-        .as_ref()
-        .map(|p| vec![p.url.clone()])
-        .unwrap_or_default();
-    let mut history_index = history.len().checked_sub(1);
-    let mut scroll_y = 0.0f32;
-    let mut last_dispatched_scroll_y = 0.0f32;
-    let mut previous_left = false;
-
-    while window.is_open() && !window.is_key_down(Key::Escape) {
-        let mut timer_navigation = None;
-        if let Some(current) = page.as_mut() {
-            let timers = current
-                .script_context
-                .dispatch_due_timers(&mut current.document);
-            if timers.executed > 0 {
-                relayout_page(current, &font, WIDTH as f32);
-            }
-            if timers.timeouts > 0 {
-                status = "Page timer interrupted · execution limit reached".to_string();
-            } else if let Some(error) = timers.errors.first() {
-                status = format!(
-                    "Page timer error · {}",
-                    error.chars().take(160).collect::<String>()
-                );
-            }
-            timer_navigation = current.script_context.take_navigation_request();
-        }
-        let mut should_navigate = false;
-        if let Some(target) = timer_navigation {
-            address = target;
-            should_navigate = true;
-        }
-        let mut should_reload = false;
-        let mut form_navigation: Option<(String, forms::FormSubmission)> = None;
-        let mut go_back = false;
-        let mut go_forward = false;
-
-        for character in input_queue.take_characters() {
-            match focus {
-                Some(FocusTarget::Address) => {
-                    append_address_character(character, &mut address, &mut address_selected);
-                }
-                Some(FocusTarget::Control(id)) => {
-                    let is_text = page
-                        .as_ref()
-                        .and_then(|current| find_control_in(&current.layout, id))
-                        .is_some_and(|control| {
-                            matches!(
-                                control.control,
-                                Some(
-                                    ControlKind::TextInput { disabled: false }
-                                        | ControlKind::Textarea { disabled: false }
-                                )
-                            )
-                        });
-                    if is_text && append_control_character(&mut page, id, character) {
-                        dirty_input = true;
-                        if let Some(current) = page.as_mut() {
-                            dispatch_input(current, id, &font);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let mut pressed_keys = window.get_keys_pressed(KeyRepeat::Yes);
-        if input_queue.take_enter_press() && !pressed_keys.contains(&Key::Enter) {
-            pressed_keys.push(Key::Enter);
-        }
-        for key in pressed_keys {
-            let ctrl_down = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
-            let alt_down = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
-            match browser_shortcut_action(key, ctrl_down, alt_down) {
-                Some(BrowserShortcutAction::FocusAddress) => {
-                    dirty_input = blur_control(&mut page, focus, dirty_input, &font);
-                    focus = Some(FocusTarget::Address);
-                    address_selected = true;
-                    continue;
-                }
-                Some(BrowserShortcutAction::Reload) => {
-                    dirty_input = blur_control(&mut page, focus, dirty_input, &font);
-                    should_reload = true;
-                    continue;
-                }
-                Some(BrowserShortcutAction::Back) => {
-                    go_back = true;
-                    continue;
-                }
-                Some(BrowserShortcutAction::Forward) => {
-                    go_forward = true;
-                    continue;
-                }
-                None => {}
-            }
-            if focus == Some(FocusTarget::Address) {
-                if key == Key::Tab {
-                    address_selected = false;
-                    focus = next_focus_target(
-                        page.as_ref(),
-                        None,
-                        window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift),
-                    );
-                } else {
-                    match edit_address_input(
-                        key,
-                        window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl),
-                        &mut address,
-                        &mut address_selected,
-                    ) {
-                        AddressInputAction::Submit => should_navigate = true,
-                        AddressInputAction::Exit => {
-                            focus = None;
-                            address_selected = false;
-                        }
-                        AddressInputAction::Continue => {}
-                    }
-                }
-            } else if let Some(FocusTarget::Control(id)) = focus {
-                let control = page.as_ref().and_then(|p| find_control_in(&p.layout, id));
-                let is_text = control.is_some_and(|c| {
-                    matches!(
-                        c.control,
-                        Some(
-                            ControlKind::TextInput { disabled: false }
-                                | ControlKind::Textarea { disabled: false }
-                        )
-                    )
-                });
-                let is_textarea = control.is_some_and(|c| {
-                    matches!(c.control, Some(ControlKind::Textarea { disabled: false }))
-                });
-                let enter_key_hints_search = page.as_ref().is_some_and(|current| {
-                    current
-                        .document
-                        .attr(id, "enterkeyhint")
-                        .is_some_and(|hint| hint.eq_ignore_ascii_case("search"))
-                });
-                let is_select = control.is_some_and(|c| {
-                    matches!(c.control, Some(ControlKind::Select { disabled: false }))
-                });
-                let is_button = control.is_some_and(|c| {
-                    matches!(c.control, Some(ControlKind::Button { disabled: false }))
-                });
-                let is_toggle = control.is_some_and(|c| {
-                    matches!(
-                        c.control,
-                        Some(
-                            ControlKind::Checkbox {
-                                disabled: false,
-                                ..
-                            } | ControlKind::Radio {
-                                disabled: false,
-                                ..
-                            }
-                        )
-                    )
-                });
-                if key == Key::Tab {
-                    dirty_input = blur_control(&mut page, focus, dirty_input, &font);
-                    focus = next_focus_target(
-                        page.as_ref(),
-                        focus,
-                        window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift),
-                    );
-                } else if (is_button && (key == Key::Enter || key == Key::Space))
-                    || (is_toggle && key == Key::Space)
-                {
-                    let source_url = address.clone();
-                    match activate_control(&mut page, id, &font, &address) {
-                        Ok(Some(submission)) => {
-                            address = submission.target.to_string();
-                            form_navigation = Some((source_url, submission));
-                            should_navigate = true;
-                        }
-                        Ok(None) => {}
-                        Err(error) => status = format!("Form not submitted · {error}"),
-                    }
-                } else if is_select && matches!(key, Key::Up | Key::Down) {
-                    if let Some(current) = page.as_mut() {
-                        if current.document.step_select(id, key == Key::Down) {
-                            dispatch_input(current, id, &font);
-                            let _ = current.script_context.dispatch_event(
-                                &mut current.document,
-                                id,
-                                "change",
-                            );
-                            relayout_page(current, &font, WIDTH as f32);
-                        }
-                    }
-                } else if is_text && key == Key::Enter {
-                    if is_textarea && !enter_key_hints_search {
-                        if edit_input(&mut page, id, |value| {
-                            if value.len() < MAX_USER_INPUT_BYTES {
-                                value.push('\n');
-                            }
-                        }) {
-                            dirty_input = true;
-                            if let Some(current) = page.as_mut() {
-                                dispatch_input(current, id, &font);
-                            }
-                        }
-                    } else {
-                        let source_url = address.clone();
-                        match submit_from_text_control(&mut page, id, &font, &address) {
-                            Ok(Some(submission)) => {
-                                address = submission.target.to_string();
-                                form_navigation = Some((source_url, submission));
-                                should_navigate = true;
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                status = format!("Form not submitted · {error}");
-                            }
-                        }
-                    }
-                } else if key == Key::PageDown || key == Key::Space && !is_text && !is_select {
-                    scroll_y += (HEIGHT - CHROME) as f32 * 0.8;
-                } else if key == Key::PageUp {
-                    scroll_y -= (HEIGHT - CHROME) as f32 * 0.8;
-                } else if is_text && key == Key::Backspace {
-                    edit_input(&mut page, id, |value| {
-                        value.pop();
-                    })
-                    .then(|| {
-                        dirty_input = true;
-                    });
-                    if let Some(current) = page.as_mut() {
-                        dispatch_input(current, id, &font);
-                    }
-                } else if is_text
-                    && (window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl))
-                    && key == Key::A
-                {
-                    edit_input(&mut page, id, |value| value.clear()).then(|| {
-                        dirty_input = true;
-                    });
-                    if let Some(current) = page.as_mut() {
-                        dispatch_input(current, id, &font);
-                    }
-                } else if key == Key::PageDown || key == Key::Space && !is_select && !is_text {
-                    scroll_y += (HEIGHT - CHROME) as f32 * 0.8;
-                }
-            } else if let Some(FocusTarget::Link(id)) = focus {
-                if key == Key::Tab {
-                    focus = next_focus_target(
-                        page.as_ref(),
-                        focus,
-                        window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift),
-                    );
-                } else if key == Key::Enter {
-                    if let Some(activation) = activate_link(&mut page, id, &font) {
-                        match activation {
-                            LinkActivation::Navigate(target) => {
-                                address = target;
-                                should_navigate = true;
-                            }
-                            LinkActivation::ScrollTo(y) => scroll_y = y,
-                        }
-                    }
-                } else if key == Key::Escape {
-                    focus = None;
-                } else if key == Key::PageDown || key == Key::Space {
-                    scroll_y += (HEIGHT - CHROME) as f32 * 0.8;
-                } else if key == Key::PageUp {
-                    scroll_y -= (HEIGHT - CHROME) as f32 * 0.8;
-                }
-            } else if let Some(FocusTarget::Element(_)) = focus {
-                if key == Key::Tab {
-                    focus = next_focus_target(
-                        page.as_ref(),
-                        focus,
-                        window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift),
-                    );
-                } else if key == Key::Escape {
-                    focus = None;
-                } else if key == Key::PageDown || key == Key::Space {
-                    scroll_y += (HEIGHT - CHROME) as f32 * 0.8;
-                } else if key == Key::PageUp {
-                    scroll_y -= (HEIGHT - CHROME) as f32 * 0.8;
-                }
-            } else {
-                if key == Key::Tab {
-                    focus = next_focus_target(
-                        page.as_ref(),
-                        None,
-                        window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift),
-                    );
-                } else if key == Key::PageDown || key == Key::Space {
-                    scroll_y += (HEIGHT - CHROME) as f32 * 0.8;
-                } else if key == Key::PageUp {
-                    scroll_y -= (HEIGHT - CHROME) as f32 * 0.8;
-                }
-            }
-            let text_or_select_focused = match (focus, page.as_ref()) {
-                (Some(FocusTarget::Control(id)), Some(current)) => {
-                    find_control_in(&current.layout, id).is_some_and(|control| {
-                        matches!(
-                            control.control,
-                            Some(
-                                ControlKind::TextInput { .. }
-                                    | ControlKind::Textarea { .. }
-                                    | ControlKind::Select { .. }
-                            )
-                        )
-                    })
-                }
-                _ => false,
-            };
-            if focus != Some(FocusTarget::Address)
-                && !text_or_select_focused
-                && !ctrl_down
-                && !alt_down
-            {
-                if let Some(target) = page_scroll_edge_target(
-                    key,
-                    page.as_ref().map_or(0.0, |p| p.layout.rect.height),
-                    (HEIGHT - CHROME) as f32,
-                ) {
-                    scroll_y = target;
-                }
-            }
-        }
-
-        if let Some((_, dy)) = window.get_scroll_wheel() {
-            scroll_y -= dy * 46.0;
-        }
-        if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Clamp) {
-            let left = window.get_mouse_down(MouseButton::Left);
-            if left && !previous_left {
-                let x = mx as usize;
-                let y = my as usize;
-                if y < CHROME {
-                    if x < 38 {
-                        go_back = true;
-                    } else if (38..76).contains(&x) {
-                        go_forward = true;
-                    } else if (76..130).contains(&x) {
-                        should_reload = true;
-                    } else {
-                        dirty_input = blur_control(&mut page, focus, dirty_input, &font);
-                        focus = Some(FocusTarget::Address);
-                        address_selected = true;
-                    }
-                } else if let Some(current) = page.as_ref() {
-                    let doc_y = my - CHROME as f32 + scroll_y;
-                    let hit = hit_control(&current.layout, mx, doc_y)
-                        .filter(|control| !control_is_disabled(control))
-                        .map(|control| {
-                            (
-                                control.node,
-                                matches!(
-                                    control.control,
-                                    Some(
-                                        ControlKind::Button { .. }
-                                            | ControlKind::Checkbox { .. }
-                                            | ControlKind::Radio { .. }
-                                    )
-                                ),
-                            )
-                        });
-                    let label_hit =
-                        if hit.is_none() && hit_link(&current.layout, mx, doc_y).is_none() {
-                            hit_label_control(
-                                &current.layout,
-                                &current.layout,
-                                &current.document,
-                                mx,
-                                doc_y,
-                            )
-                            .filter(|(_, id)| {
-                                find_control_in(&current.layout, *id)
-                                    .is_some_and(|control| !control_is_disabled(control))
-                            })
-                        } else {
-                            None
-                        };
-                    if let Some((control_id, is_button)) = hit {
-                        dirty_input = blur_control(&mut page, focus, dirty_input, &font);
-                        focus = Some(FocusTarget::Control(control_id));
-                        if is_button {
-                            let source_url = address.clone();
-                            match activate_control(&mut page, control_id, &font, &address) {
-                                Ok(Some(submission)) => {
-                                    address = submission.target.to_string();
-                                    form_navigation = Some((source_url, submission));
-                                    should_navigate = true;
-                                }
-                                Ok(None) => {}
-                                Err(error) => status = format!("Form not submitted · {error}"),
-                            }
-                        }
-                    } else if let Some((label_id, control_id)) = label_hit {
-                        dirty_input = blur_control(&mut page, focus, dirty_input, &font);
-                        focus = Some(FocusTarget::Control(control_id));
-                        let source_url = address.clone();
-                        match activate_label(&mut page, label_id, control_id, &font, &address) {
-                            Ok(Some(submission)) => {
-                                address = submission.target.to_string();
-                                form_navigation = Some((source_url, submission));
-                                should_navigate = true;
-                            }
-                            Ok(None) => {}
-                            Err(error) => status = format!("Form not submitted · {error}"),
-                        }
-                    } else if let Some((target_node, _)) =
-                        hit_link_target(&current.layout, mx, doc_y)
-                    {
-                        if let Some(link_id) = anchor_link_ancestor(&current.document, target_node)
-                        {
-                            dirty_input = blur_control(&mut page, focus, dirty_input, &font);
-                            focus = Some(FocusTarget::Link(link_id));
-                            if let Some(activation) = activate_link(&mut page, link_id, &font) {
-                                match activation {
-                                    LinkActivation::Navigate(target) => {
-                                        address = target;
-                                        should_navigate = true;
-                                    }
-                                    LinkActivation::ScrollTo(y) => scroll_y = y,
-                                }
-                            }
-                        }
-                    } else if let Some(target_node) =
-                        hit_tabindex_element(&current.layout, &current.document, mx, doc_y)
-                    {
-                        dirty_input = blur_control(&mut page, focus, dirty_input, &font);
-                        focus = Some(FocusTarget::Element(target_node));
-                    }
-                }
-            }
-            previous_left = left;
-        }
-
-        if go_back {
-            if let Some(index) = history_index.filter(|&i| i > 0) {
-                history_index = Some(index - 1);
-                address = history[index - 1].clone();
-                should_navigate = true;
-                should_reload = true;
-            }
-        }
-        if go_forward {
-            if let Some(index) = history_index.filter(|&i| i + 1 < history.len()) {
-                history_index = Some(index + 1);
-                address = history[index + 1].clone();
-                should_navigate = true;
-                should_reload = true;
-            }
-        }
-        if let Some(target) = page
-            .as_mut()
-            .and_then(|current| current.script_context.take_navigation_request())
-        {
-            address = target;
-            form_navigation = None;
-            should_navigate = true;
-            should_reload = false;
-        }
-        if should_reload {
-            should_navigate = true;
-        }
-        if should_navigate {
-            dirty_input = blur_control(&mut page, focus, dirty_input, &font);
-            address = normalize_input(&address);
-            let loaded_page = match form_navigation.as_ref().filter(|_| !should_reload) {
-                Some((source_url, submission)) => {
-                    load_page_from_form(submission, source_url, WIDTH as f32, &font)
-                }
-                None => load_page(&address, WIDTH as f32, &font),
-            };
-            match loaded_page {
-                Ok(current) => {
-                    address = current.url.clone();
-                    status = current.status.clone();
-                    if !should_reload {
-                        if let Some(index) = history_index {
-                            history.truncate(index + 1);
-                        }
-                        if history.last() != Some(&current.url) {
-                            history.push(current.url.clone());
-                        }
-                        history_index = history.len().checked_sub(1);
-                    }
-                    page = Some(current);
-                }
-                Err(_) => {
-                    page = None;
-                    status = "Could not load page · check the address and connection".to_string();
-                }
-            }
-            focus = None;
-            address_selected = false;
-            scroll_y = 0.0;
-            last_dispatched_scroll_y = 0.0;
-        }
-
-        sync_document_focus_from_shell(&mut page, focus, &font);
-        let mut frame = Frame::new(WIDTH, HEIGHT, 0x00f4_f5f7);
-        fill_rect(&mut frame, 0, 0, WIDTH, CHROME, 0x00eb_edf0);
-        paint::draw_text(&mut frame, "<", 13.0, 15.0, 20.0, 0x0039_4149, &font);
-        paint::draw_text(&mut frame, ">", 48.0, 15.0, 20.0, 0x0039_4149, &font);
-        paint::draw_text(&mut frame, "R", 91.0, 17.0, 16.0, 0x0039_4149, &font);
-        fill_rect(
-            &mut frame,
-            132,
-            8,
-            WIDTH - 145,
-            36,
-            if focus == Some(FocusTarget::Address) {
-                0x00ff_ffff
-            } else {
-                0x00fa_fafb
-            },
-        );
-        stroke_rect(
-            &mut frame,
-            132,
-            8,
-            WIDTH - 145,
-            36,
-            if focus == Some(FocusTarget::Address) {
-                0x0048_7de8
-            } else {
-                0x00c9_cdd2
-            },
-        );
-        let selected_address = focus == Some(FocusTarget::Address) && address_selected;
-        if selected_address && !address.is_empty() {
-            let selection_width = address
-                .chars()
-                .map(|ch| font.advance(ch, 16.0, FontFamily::SansSerif).max(0.0))
-                .sum::<f32>()
-                .ceil() as usize;
-            fill_rect(
-                &mut frame,
-                144,
-                13,
-                selection_width.min(WIDTH.saturating_sub(158)),
-                22,
-                0x0048_7de8,
-            );
-        }
-        paint::draw_text(
-            &mut frame,
-            &address,
-            144.0,
-            16.0,
-            16.0,
-            if selected_address {
-                0x00ff_ffff
-            } else {
-                0x0023_2930
-            },
-            &font,
-        );
-
-        let viewport_h = HEIGHT.saturating_sub(CHROME);
-        let mut viewport = Frame::new(WIDTH, viewport_h, 0x00ff_ffff);
-        if let Some(current) = page.as_mut() {
-            let max_scroll = (current.layout.rect.height - viewport_h as f32).max(0.0);
-            scroll_y = scroll_y.clamp(0.0, max_scroll);
-            if (scroll_y - last_dispatched_scroll_y).abs() > f32::EPSILON {
-                last_dispatched_scroll_y = scroll_y;
-                let event = current
-                    .script_context
-                    .dispatch_viewport_scroll_event(&mut current.document, scroll_y);
-                if event.executed > 0 {
-                    relayout_page(current, &font, WIDTH as f32);
-                    let max_scroll = (current.layout.rect.height - viewport_h as f32).max(0.0);
-                    scroll_y = scroll_y.clamp(0.0, max_scroll);
-                }
-                if event.timeouts > 0 {
-                    status =
-                        "Page scroll handler interrupted · execution limit reached".to_string();
-                } else if let Some(error) = event.errors.first() {
-                    status = format!(
-                        "Page scroll handler error · {}",
-                        error.chars().take(160).collect::<String>()
-                    );
-                }
-            }
-            paint::paint_with_images(
-                &current.layout,
-                &mut viewport,
-                scroll_y,
-                &font,
-                &current.images,
-            );
-            if let Some(
-                FocusTarget::Control(id) | FocusTarget::Link(id) | FocusTarget::Element(id),
-            ) = focus
-            {
-                if let Some(target) = find_layout_node(&current.layout, id) {
-                    draw_focus_outline(&mut viewport, target.rect, scroll_y);
-                }
-            }
-            let count = viewport
-                .pixels
-                .len()
-                .min(frame.pixels.len().saturating_sub(CHROME * WIDTH));
-            frame.pixels[CHROME * WIDTH..CHROME * WIDTH + count]
-                .copy_from_slice(&viewport.pixels[..count]);
-            window.set_title(&format!("{} — Kiln Browser", current.title));
-        } else {
-            paint::draw_text(
-                &mut viewport,
-                "This page could not be displayed.",
-                28.0,
-                32.0,
-                20.0,
-                0x0060_2020,
-                &font,
-            );
-            paint::draw_text(&mut viewport, &status, 28.0, 70.0, 15.0, 0x0047_4e57, &font);
-            let count = viewport
-                .pixels
-                .len()
-                .min(frame.pixels.len().saturating_sub(CHROME * WIDTH));
-            frame.pixels[CHROME * WIDTH..CHROME * WIDTH + count]
-                .copy_from_slice(&viewport.pixels[..count]);
-        }
-        fill_rect(&mut frame, 0, HEIGHT - 22, WIDTH, 22, 0x00f4_f5f7);
-        paint::draw_text(
-            &mut frame,
-            &status,
-            12.0,
-            (HEIGHT - 20) as f32,
-            11.0,
-            0x005c_6670,
-            &font,
-        );
-        window
-            .update_with_buffer(&frame.pixels, WIDTH, HEIGHT)
-            .map_err(|e| format!("display update failed: {e}"))?;
-    }
     Ok(())
 }
 
@@ -2587,32 +1775,6 @@ fn find_layout_node(node: &LayoutBox, id: NodeId) -> Option<&LayoutBox> {
         .find_map(|child| find_layout_node(child, id))
 }
 
-fn draw_focus_outline(frame: &mut Frame, rect: Rect, scroll_y: f32) {
-    let left_f = rect.x.floor();
-    let right_f = (rect.x + rect.width).ceil();
-    let top_f = (rect.y - scroll_y).floor();
-    let bottom_f = (rect.y - scroll_y + rect.height).ceil();
-    if right_f <= 0.0
-        || bottom_f <= 0.0
-        || left_f >= frame.width as f32
-        || top_f >= frame.height as f32
-    {
-        return;
-    }
-    let left = left_f.max(0.0) as usize;
-    let top = top_f.max(0.0) as usize;
-    let right = right_f.min(frame.width as f32) as usize;
-    let bottom = bottom_f.min(frame.height as f32) as usize;
-    stroke_rect(
-        frame,
-        left,
-        top,
-        right.saturating_sub(left),
-        bottom.saturating_sub(top),
-        0x0048_7de8,
-    );
-}
-
 fn is_negative_tabindex(value: &str) -> bool {
     let value = value.trim();
     let Some(digits) = value.strip_prefix('-') else {
@@ -2760,7 +1922,7 @@ fn dispatch_input(page: &mut Page, id: usize, font: &Font) {
     let _ = page
         .script_context
         .dispatch_event(&mut page.document, id, "input");
-    relayout_page(page, font, WIDTH as f32);
+    relayout_page(page, font, viewport_width());
 }
 
 fn input_type(doc: &Document, id: NodeId) -> String {
@@ -2853,7 +2015,7 @@ fn submit_form(
                     .script_context
                     .dispatch_event(&mut page.document, id, "invalid");
             }
-            relayout_page(page, font, WIDTH as f32);
+            relayout_page(page, font, viewport_width());
             return Err(error);
         }
     }
@@ -2893,7 +2055,7 @@ fn submit_from_text_control(
         activate_control(page, submitter, font, current_url)
     } else if let Some(current) = page.as_mut() {
         let target = submit_form(current, form, None, font, current_url)?;
-        relayout_page(current, font, WIDTH as f32);
+        relayout_page(current, font, viewport_width());
         Ok(target)
     } else {
         Ok(None)
@@ -2914,7 +2076,7 @@ fn activate_label(
         .script_context
         .dispatch_event(&mut current.document, label, "click");
     if click.default_prevented {
-        relayout_page(current, font, WIDTH as f32);
+        relayout_page(current, font, viewport_width());
         return Ok(None);
     }
     activate_control(page, control, font, current_url)
@@ -2925,7 +2087,7 @@ fn activate_link(page: &mut Option<Page>, id: NodeId, font: &Font) -> Option<Lin
     let click = current
         .script_context
         .dispatch_event(&mut current.document, id, "click");
-    relayout_page(current, font, WIDTH as f32);
+    relayout_page(current, font, viewport_width());
     if click.default_prevented {
         return None;
     }
@@ -2974,7 +2136,7 @@ fn activate_control(
         .script_context
         .dispatch_event(&mut page.document, id, "click");
     if click.default_prevented {
-        relayout_page(page, font, WIDTH as f32);
+        relayout_page(page, font, viewport_width());
         return Ok(None);
     }
 
@@ -3015,7 +2177,7 @@ fn activate_control(
         | ControlKind::Select { .. }
         | ControlKind::Button { .. } => None,
     };
-    relayout_page(page, font, WIDTH as f32);
+    relayout_page(page, font, viewport_width());
     Ok(target)
 }
 
@@ -3036,7 +2198,7 @@ fn blur_control(
                 let _ = page
                     .script_context
                     .dispatch_event(&mut page.document, id, "change");
-                relayout_page(page, font, WIDTH as f32);
+                relayout_page(page, font, viewport_width());
             }
         }
     }
@@ -3071,7 +2233,7 @@ fn sync_document_focus_from_shell(
     if !page.document.set_focused_element(focused_element) {
         return false;
     }
-    relayout_page(page, font, WIDTH as f32);
+    relayout_page(page, font, viewport_width());
     true
 }
 
@@ -3104,16 +2266,6 @@ fn fill_rect(frame: &mut Frame, x: usize, y: usize, w: usize, h: usize, color: u
     }
 }
 
-fn stroke_rect(frame: &mut Frame, x: usize, y: usize, w: usize, h: usize, color: u32) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    fill_rect(frame, x, y, w, 1, color);
-    fill_rect(frame, x, y.saturating_add(h - 1), w, 1, color);
-    fill_rect(frame, x, y, 1, h, color);
-    fill_rect(frame, x.saturating_add(w - 1), y, 1, h, color);
-}
-
 fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -3129,21 +2281,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread::JoinHandle;
 
-    #[test]
-    fn address_selection_replaces_text_and_backspace_clears_it() {
-        let mut address = "https://example.com/old".to_string();
-        let mut selected = true;
-        assert!(append_address_character('d', &mut address, &mut selected));
-        assert_eq!(address, "d");
-        assert!(!selected);
-
-        edit_address_input(Key::A, true, &mut address, &mut selected);
-        assert_eq!(address, "d");
-        assert!(selected);
-        edit_address_input(Key::Backspace, false, &mut address, &mut selected);
-        assert!(address.is_empty());
-        assert!(!selected);
-    }
 
     #[test]
     fn immediate_meta_refresh_resolves_http_targets_and_rejects_delayed_or_script_urls() {
@@ -3164,37 +2301,6 @@ mod tests {
         assert_eq!(immediate_meta_refresh_target(&unsafe_target, &base), None);
     }
 
-    #[test]
-    fn callback_text_is_kept_and_enter_submits_the_duckduckgo_search_form() {
-        let font = paint::load_default_font().unwrap();
-        let mut page = Some(page_from_html(
-            r#"<form method="post" action="/html/"><input id="query" type="search" name="q"><input type="submit" name="b" value=""></form>"#,
-            &font,
-        ));
-        let query = node_with_id(&page.as_ref().unwrap().document, "query");
-        let queue = InputQueue::default();
-        let mut callback = BrowserInputCallback::new(queue.clone());
-        let phrase = "sydney weather bureau of meteorology";
-        for character in phrase.chars() {
-            callback.add_char(character as u32);
-        }
-        callback.set_key_state(Key::Enter, true);
-        callback.set_key_state(Key::Enter, false);
-
-        for character in queue.take_characters() {
-            assert!(append_control_character(&mut page, query, character));
-        }
-        assert_eq!(page.as_ref().unwrap().document.control_value(query), phrase);
-        assert!(queue.take_enter_press());
-
-        let submission =
-            submit_from_text_control(&mut page, query, &font, "http://example.test/html/")
-                .unwrap()
-                .expect("Enter should submit the search form");
-        assert_eq!(submission.method, forms::FormMethod::Post);
-        assert_eq!(submission.target.as_str(), "http://example.test/html/");
-        assert_eq!(submission.body, "q=sydney+weather+bureau+of+meteorology&b=");
-    }
 
     #[test]
     fn duckduckgo_enter_key_hint_submits_textarea_search_form() {
@@ -3223,66 +2329,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn alt_arrow_keys_map_to_history_navigation() {
-        assert_eq!(
-            history_key_action(Key::Left, true),
-            Some(HistoryKeyAction::Back)
-        );
-        assert_eq!(
-            history_key_action(Key::Right, true),
-            Some(HistoryKeyAction::Forward)
-        );
-        assert_eq!(history_key_action(Key::Left, false), None);
-        assert_eq!(history_key_action(Key::Up, true), None);
-    }
 
-    #[test]
-    fn browser_shortcuts_map_address_reload_and_history_actions() {
-        assert_eq!(
-            browser_shortcut_action(Key::L, true, false),
-            Some(BrowserShortcutAction::FocusAddress)
-        );
-        assert_eq!(
-            browser_shortcut_action(Key::D, false, true),
-            Some(BrowserShortcutAction::FocusAddress)
-        );
-        assert_eq!(
-            browser_shortcut_action(Key::F6, false, false),
-            Some(BrowserShortcutAction::FocusAddress)
-        );
-        assert_eq!(
-            browser_shortcut_action(Key::R, true, false),
-            Some(BrowserShortcutAction::Reload)
-        );
-        assert_eq!(
-            browser_shortcut_action(Key::F5, false, false),
-            Some(BrowserShortcutAction::Reload)
-        );
-        assert_eq!(
-            browser_shortcut_action(Key::Left, false, true),
-            Some(BrowserShortcutAction::Back)
-        );
-        assert_eq!(
-            browser_shortcut_action(Key::Right, false, true),
-            Some(BrowserShortcutAction::Forward)
-        );
-        assert_eq!(browser_shortcut_action(Key::L, false, false), None);
-        assert_eq!(browser_shortcut_action(Key::L, true, true), None);
-        assert_eq!(browser_shortcut_action(Key::F6, true, false), None);
-        assert_eq!(browser_shortcut_action(Key::Left, true, true), None);
-    }
 
-    #[test]
-    fn home_and_end_scroll_targets_reach_page_edges_and_bound_short_pages() {
-        assert_eq!(page_scroll_edge_target(Key::Home, 1800.0, 706.0), Some(0.0));
-        assert_eq!(
-            page_scroll_edge_target(Key::End, 1800.0, 706.0),
-            Some(1094.0)
-        );
-        assert_eq!(page_scroll_edge_target(Key::End, 400.0, 706.0), Some(0.0));
-        assert_eq!(page_scroll_edge_target(Key::PageDown, 1800.0, 706.0), None);
-    }
 
     #[test]
     fn default_submitter_can_be_outside_its_form() {
@@ -4394,7 +3442,7 @@ mod tests {
         ));
         let textarea = node_with_id(&page.as_ref().unwrap().document, "notes");
         assert!(edit_input(&mut page, textarea, |value| value.push_str(" edited")));
-        relayout_page(page.as_mut().unwrap(), &font, WIDTH as f32);
+        relayout_page(page.as_mut().unwrap(), &font, viewport_width());
         assert!(!blur_control(
             &mut page,
             Some(FocusTarget::Control(textarea)),
@@ -5625,23 +4673,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn focus_outline_draws_a_visible_scroll_adjusted_ring() {
-        let mut frame = Frame::new(10, 10, 0x00ff_ffff);
-        draw_focus_outline(
-            &mut frame,
-            Rect {
-                x: 2.0,
-                y: 5.0,
-                width: 4.0,
-                height: 3.0,
-            },
-            3.0,
-        );
-        assert_eq!(frame.pixels[2 + 2 * frame.width], 0x0048_7de8);
-        assert_eq!(frame.pixels[5 + 3 * frame.width], 0x0048_7de8);
-        assert_eq!(frame.pixels[3 + 3 * frame.width], 0x00ff_ffff);
-    }
 
     #[test]
     fn overflow_clipping_limits_link_control_and_label_hit_testing() {
@@ -5889,4 +4920,10 @@ mod js_integration_tests {
         collect_layout_text(&page.layout, &mut rendered_text);
         assert!(rendered_text.contains("Listener clicks: 2"));
     }
+}
+
+#[allow(dead_code)]
+fn assert_page_is_send() {
+    fn is_send<T: Send>() {}
+    is_send::<Page>();
 }

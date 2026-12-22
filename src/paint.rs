@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 const MAX_COORD: f32 = 16_777_216.0;
 
 const EMBEDDED_DEFAULT_FONT: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
+const EMBEDDED_BOLD_FONT: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf");
 const EMBEDDED_SERIF_FONT: &[u8] = include_bytes!("../assets/fonts/NotoSerif-Regular.ttf");
 const EMBEDDED_MONOSPACE_FONT: &[u8] = include_bytes!("../assets/fonts/NotoSansMono-Regular.ttf");
 const EMBEDDED_CJK_FONT: &[u8] = include_bytes!("../assets/fonts/NotoSansCJK-Subset.ttf");
@@ -17,6 +18,7 @@ const EMBEDDED_CJK_FONT: &[u8] = include_bytes!("../assets/fonts/NotoSansCJK-Sub
 #[derive(Clone)]
 pub struct FontBook {
     sans: Arc<fontdue::Font>,
+    sans_bold: Arc<fontdue::Font>,
     serif: Arc<fontdue::Font>,
     monospace: Arc<fontdue::Font>,
     cjk: Arc<fontdue::Font>,
@@ -28,8 +30,13 @@ impl FontBook {
         let serif = load_bundled_font(EMBEDDED_SERIF_FONT, "Noto Serif")?;
         let monospace = load_bundled_font(EMBEDDED_MONOSPACE_FONT, "Noto Sans Mono")?;
         let cjk = load_bundled_font(EMBEDDED_CJK_FONT, "Noto Sans CJK fallback")?;
+        let sans = Arc::new(sans);
+        let sans_bold = load_bundled_font(EMBEDDED_BOLD_FONT, "DejaVu Sans Bold")
+            .map(Arc::new)
+            .unwrap_or_else(|_| Arc::clone(&sans));
         Ok(Self {
-            sans: Arc::new(sans),
+            sans_bold,
+            sans,
             serif: Arc::new(serif),
             monospace: Arc::new(monospace),
             cjk: Arc::new(cjk),
@@ -57,6 +64,26 @@ impl FontBook {
 
     pub(crate) fn advance(&self, character: char, size: f32, family: FontFamily) -> f32 {
         self.font_for(family, character)
+            .metrics(character, size)
+            .advance_width
+    }
+
+    /// Whether `family` has a real bold face (so no synthetic emboldening is needed).
+    pub(crate) fn has_bold_face(&self, family: FontFamily) -> bool {
+        family == FontFamily::SansSerif && !Arc::ptr_eq(&self.sans, &self.sans_bold)
+    }
+
+    /// The face used for `character`, preferring the bold face when `bold` is set.
+    pub(crate) fn font_for_weight(&self, family: FontFamily, character: char, bold: bool) -> &fontdue::Font {
+        if bold && self.has_bold_face(family) && self.sans_bold.has_glyph(character) {
+            &self.sans_bold
+        } else {
+            self.font_for(family, character)
+        }
+    }
+
+    pub(crate) fn advance_weighted(&self, character: char, size: f32, family: FontFamily, bold: bool) -> f32 {
+        self.font_for_weight(family, character, bold)
             .metrics(character, size)
             .advance_width
     }
@@ -1213,6 +1240,7 @@ fn paint_box_uncomposited(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn paint(root: &LayoutBox, frame: &mut Frame, scroll_y: f32, font: &FontBook) {
     paint_with_images(root, frame, scroll_y, font, &ImageMap::new());
 }
@@ -1423,8 +1451,10 @@ fn draw_text_styled_clipped(
     if !clip.valid() {
         return;
     }
+    let real_bold = bold && font.has_bold_face(family);
+    let bold = bold && !real_bold;
     for ch in text.chars() {
-        let (metrics, bitmap) = font.font_for(family, ch).rasterize(ch, size);
+        let (metrics, bitmap) = font.font_for_weight(family, ch, real_bold).rasterize(ch, size);
         let gx = px(pen_x + metrics.xmin as f32);
         let gy = px(baseline - metrics.height as f32 - metrics.ymin as f32);
         for row in 0..metrics.height {
@@ -1468,6 +1498,7 @@ fn draw_text_styled_clipped(
     }
 }
 
+#[allow(dead_code)]
 pub fn draw_text(
     frame: &mut Frame,
     text: &str,
@@ -1510,7 +1541,7 @@ fn draw_multiline_clipped(
         let mut current_width = 0.0f32;
         for ch in paragraph.chars() {
             let extra = letter_spacing + if ch == ' ' { word_spacing } else { 0.0 };
-            let advance = (font.advance(ch, size, family) + extra).max(0.0);
+            let advance = (font.advance_weighted(ch, size, family, bold) + extra).max(0.0);
             if !current.is_empty() && current_width + advance > max_width {
                 draw_text_styled_clipped(
                     frame,
@@ -2900,4 +2931,48 @@ mod tests {
         paint(&root, &mut frame, 0.0, &font);
         assert_ne!(frame.pixels[0], 0x00ff_ffff);
     }
+}
+
+/// Draw one line of browser-chrome text clipped to `[left, right) × [top, bottom)`.
+/// `y` is the top of the em box (the baseline sits at `y + size`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_text_clip(
+    frame: &mut Frame,
+    text: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: u32,
+    font: &FontBook,
+    clip: (i32, i32, i32, i32),
+    bold: bool,
+) {
+    let (left, top, right, bottom) = clip;
+    draw_text_styled_clipped(
+        frame,
+        text,
+        x,
+        y,
+        size,
+        color,
+        font,
+        FontFamily::SansSerif,
+        Clip {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        bold,
+        false,
+        0.0,
+        0.0,
+    );
+}
+
+/// Width of `text` in browser-chrome sans-serif at `size`.
+pub(crate) fn measure_text(text: &str, size: f32, font: &FontBook) -> f32 {
+    text.chars()
+        .map(|ch| font.advance(ch, size, FontFamily::SansSerif).max(0.0))
+        .sum()
 }

@@ -9,10 +9,10 @@ description = "A small Linux browser prototype with an original HTML/CSS renderi
 fontdue = "0.9.3"
 encoding_rs = "0.8.35"
 htmlize = { version = "1.1.0", default-features = false, features = ["unescape"] }
-image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico", "bmp"] }
 minifb = "0.27.0"
 # rquickjs 0.15 is the maintained QuickJS-NG binding; macro/classes expose only our small DOM façade.
-rquickjs = { version = "0.15.0", default-features = false, features = ["std", "macro", "classes"] }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "macro", "classes", "parallel"] }
 serde_json = "1.0.157"
 cookie = { version = "0.18", default-features = false }
 cookie_store = { version = "0.21.1", features = ["preserve_order"], default-features = false }

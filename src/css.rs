@@ -10,7 +10,8 @@ use crate::model::{
     AlignContent, AlignItems, BorderStyle, BoxSizing, ComputedStyle, CornerRadius, Display,
     Document, FlexDirection, FlexWrap, FontFamily, FontStyle, GradientStop, GridAutoFlow,
     GridPlacement, GridTrackBreadth, InsetValue, JustifyContent, LineHeight, LinearGradient,
-    NodeId, NodeKind, ObjectFit, ObjectPosition, ObjectPositionValue, Overflow, PointerEvents,
+    Clear, Float, NodeId, NodeKind, ObjectFit, ObjectPosition, ObjectPositionValue, Overflow,
+    PointerEvents,
     Position, RadiusValue, TextAlign, TextDecoration, TextIndent, TextTransform, Visibility,
     WhiteSpace, Width,
 };
@@ -144,6 +145,7 @@ struct Winner {
     order: usize,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_styles(doc: &Document) -> Vec<ComputedStyle> {
     compute_styles_for_viewport(doc, 800.0)
 }
@@ -847,6 +849,9 @@ fn is_valid_declaration(name: &str, value: &str) -> bool {
             parse_grid_track_list(value, 16.0).is_some()
         }
         "grid-auto-columns" | "grid-auto-rows" => parse_grid_track(value, 16.0).is_some(),
+        "grid-template" => parse_grid_template_shorthand(value, 16.0).is_some(),
+        "grid-template-areas" => parse_grid_template_areas(value).is_some(),
+        "grid-area" => parse_grid_area_name(value).is_some() || parse_grid_placement_shorthand(value).is_some(),
         "grid-auto-flow" => parse_grid_auto_flow(value).is_some(),
         "grid-column" | "grid-row" => parse_grid_placement_shorthand(value).is_some(),
         "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
@@ -942,6 +947,18 @@ fn is_valid_declaration(name: &str, value: &str) -> bool {
                 || parse_width(value, 16.0).is_some_and(|width| !matches!(width, Width::Auto))
         }
         "height" => value.trim().eq_ignore_ascii_case("auto") || finite_nonnegative_length(value),
+        "min-height" | "max-height" => {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "auto" | "none")
+                || finite_nonnegative_length(value)
+        }
+        "float" => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "none" | "left" | "right" | "inline-start" | "inline-end"
+        ),
+        "clear" => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "none" | "left" | "right" | "both" | "inline-start" | "inline-end"
+        ),
         "overflow-x" | "overflow-y" => parse_overflow(value).is_some(),
         "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
             parse_margin_side(value, 16.0).is_some()
@@ -1036,6 +1053,26 @@ fn apply_winners(
     if let Some(x) = get(w, "align-content") {
         if let Some(v) = parse_align_content(x) {
             style.align_content = v;
+        }
+    }
+    if let Some(x) = get(w, "grid-template") {
+        if let Some((rows, columns, areas)) = parse_grid_template_shorthand(x, style.font_size) {
+            style.grid_template_rows = rows;
+            style.grid_template_columns = columns;
+            style.grid_template_areas = areas;
+        }
+    }
+    if let Some(x) = get(w, "grid-template-areas") {
+        if let Some(v) = parse_grid_template_areas(x) {
+            style.grid_template_areas = v;
+        }
+    }
+    if let Some(x) = get(w, "grid-area") {
+        if let Some(v) = parse_grid_area_name(x) {
+            style.grid_area = v;
+        } else if let Some(v) = parse_grid_placement_shorthand(x) {
+            // `grid-area: row-start / column-start / ...` — use the row part.
+            style.grid_row = v;
         }
     }
     if let Some(x) = get(w, "grid-template-columns") {
@@ -1295,7 +1332,42 @@ fn apply_winners(
         };
     }
     if let Some(x) = get(w, "height") {
-        style.height = parse_length(x, 16.0, style.font_size);
+        // Percentage heights need a definite containing-block height, which this
+        // engine does not track, so they behave as `auto`.
+        style.height = if x.trim().ends_with('%') {
+            None
+        } else {
+            parse_length(x, style.font_size, 16.0)
+        };
+    }
+    if let Some(x) = get(w, "min-height") {
+        style.min_height = if x.trim().ends_with('%') {
+            None
+        } else {
+            parse_length(x, style.font_size, 16.0)
+        };
+    }
+    if let Some(x) = get(w, "max-height") {
+        style.max_height = if x.trim().ends_with('%') {
+            None
+        } else {
+            parse_length(x, style.font_size, 16.0)
+        };
+    }
+    if let Some(x) = get(w, "float") {
+        style.float = match x.trim().to_ascii_lowercase().as_str() {
+            "left" | "inline-start" => Float::Left,
+            "right" | "inline-end" => Float::Right,
+            _ => Float::None,
+        };
+    }
+    if let Some(x) = get(w, "clear") {
+        style.clear = match x.trim().to_ascii_lowercase().as_str() {
+            "left" | "inline-start" => Clear::Left,
+            "right" | "inline-end" => Clear::Right,
+            "both" => Clear::Both,
+            _ => Clear::None,
+        };
     }
     if let Some(x) = get(w, "border-width") {
         apply_border_box_value(x, &mut style.border_width, style.font_size);
@@ -4171,6 +4243,11 @@ fn parse_display(s: &str) -> Option<Display> {
         "flex" => Some(Display::Flex),
         "grid" => Some(Display::Grid),
         "inline-grid" => Some(Display::InlineGrid),
+        "inline-block" | "table-cell" | "table-caption" => Some(Display::InlineBlock),
+        "inline-flex" => Some(Display::InlineFlex),
+        "list-item" | "flow-root" | "table" | "inline-table" | "table-row-group"
+        | "table-header-group" | "table-footer-group" | "table-row" => Some(Display::Block),
+        "contents" => Some(Display::Inline),
         "none" => Some(Display::None),
         _ => None,
     }
@@ -4427,9 +4504,27 @@ fn split_ws_top(s: &str) -> Vec<&str> {
     out
 }
 
+fn strip_grid_line_names(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut depth = 0usize;
+    for c in value.chars() {
+        match c {
+            '[' => {
+                depth += 1;
+                out.push(' ');
+            }
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn parse_grid_track_list(value: &str, em: f32) -> Option<Vec<GridTrackBreadth>> {
+    let value = strip_grid_line_names(value);
     let mut tracks = Vec::new();
-    for token in split_ws_top(value) {
+    for token in split_ws_top(&value) {
         if token.eq_ignore_ascii_case("none") {
             return None;
         }
@@ -4455,7 +4550,7 @@ fn parse_grid_track_list(value: &str, em: f32) -> Option<Vec<GridTrackBreadth>> 
 
 fn parse_grid_track(value: &str, em: f32) -> Option<GridTrackBreadth> {
     let x = value.trim().to_ascii_lowercase();
-    if x == "auto" {
+    if x == "auto" || x == "min-content" || x == "max-content" || x.starts_with("fit-content(") {
         return Some(GridTrackBreadth::Auto);
     }
     if let Some(inner) = x.strip_prefix("minmax(").and_then(|x| x.strip_suffix(')')) {
@@ -4517,6 +4612,92 @@ fn parse_grid_line(value: &str) -> Option<(Option<i32>, Option<u32>)> {
     }
     let line = token.parse::<i32>().ok()?;
     (line > 0).then_some((Some(line), None))
+}
+
+/// Parse `grid-template-areas` strings into rows of cell names. Every row must
+/// have the same number of cells.
+fn parse_grid_template_areas(value: &str) -> Option<Vec<Vec<String>>> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let mut rows = Vec::new();
+    let mut rest = value;
+    while let Some(open) = rest.find(|c| c == '"' || c == '\'') {
+        let quote = rest[open..].chars().next()?;
+        let after = &rest[open + 1..];
+        let close = after.find(quote)?;
+        let row: Vec<String> = after[..close]
+            .split_whitespace()
+            .flat_map(|cell| {
+                // "..." is one null cell token, as is any run of dots.
+                if cell.chars().all(|c| c == '.') { vec![".".to_string()] } else { vec![cell.to_string()] }
+            })
+            .collect();
+        if row.is_empty() {
+            return None;
+        }
+        rows.push(row);
+        rest = &after[close + 1..];
+    }
+    if rows.is_empty() || rows.len() > 64 {
+        return None;
+    }
+    let width = rows[0].len();
+    rows.iter().all(|row| row.len() == width && width <= 64).then_some(rows)
+}
+
+/// Parse the `grid-template` shorthand: `none`, `<rows> / <columns>`, or area
+/// strings each optionally followed by a row size, then `/ <columns>`.
+fn parse_grid_template_shorthand(
+    value: &str,
+    em: f32,
+) -> Option<(Vec<GridTrackBreadth>, Vec<GridTrackBreadth>, Vec<Vec<String>>)> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("none") {
+        return Some((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let parts = split_top(value, '/');
+    if parts.len() > 2 {
+        return None;
+    }
+    let columns = match parts.get(1) {
+        Some(columns) => parse_grid_track_list(columns, em)?,
+        None => Vec::new(),
+    };
+    let left = parts[0].trim();
+    if left.contains('"') || left.contains('\'') {
+        let areas = parse_grid_template_areas(left)?;
+        // Row sizes follow their area string; a row without one is auto.
+        let mut rows = Vec::new();
+        let mut rest = strip_grid_line_names(left);
+        while let Some(open) = rest.find(|c| c == '"' || c == '\'') {
+            let quote = rest[open..].chars().next()?;
+            let close = rest[open + 1..].find(quote)? + open + 1;
+            let tail = rest[close + 1..].to_string();
+            let next = tail.find(|c| c == '"' || c == '\'').unwrap_or(tail.len());
+            let size = tail[..next].trim();
+            rows.push(if size.is_empty() { GridTrackBreadth::Auto } else { parse_grid_track(size, em)? });
+            rest = tail;
+        }
+        Some((rows, columns, areas))
+    } else {
+        if parts.len() != 2 {
+            return None;
+        }
+        Some((parse_grid_track_list(left, em)?, columns, Vec::new()))
+    }
+}
+
+fn parse_grid_area_name(value: &str) -> Option<Option<String>> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("auto") {
+        return Some(None);
+    }
+    let valid = !value.is_empty()
+        && value.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        && !value.chars().next().is_some_and(|c| c.is_ascii_digit());
+    valid.then(|| Some(value.to_string()))
 }
 
 fn parse_grid_placement_shorthand(value: &str) -> Option<GridPlacement> {
@@ -4880,10 +5061,29 @@ fn expand_inset_shorthand(value: &str) -> Option<Vec<String>> {
     Some(expanded.into_iter().map(str::to_owned).collect())
 }
 
+/// Viewport size used to resolve `vw`/`vh` lengths, kept current by the shell.
+pub(crate) static VIEWPORT_SIZE: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((1280.0, 733.0));
+
+pub(crate) fn set_viewport_size(width: f32, height: f32) {
+    if let Ok(mut size) = VIEWPORT_SIZE.lock() {
+        *size = (width, height);
+    }
+}
+
+fn viewport_size() -> (f32, f32) {
+    VIEWPORT_SIZE.lock().map(|size| *size).unwrap_or((1280.0, 733.0))
+}
+
 fn parse_length(s: &str, em: f32, rem: f32) -> Option<f32> {
     let x = s.trim().to_ascii_lowercase();
     if x == "auto" || x == "none" {
         return None;
+    }
+    if let Some(v) = x.strip_suffix("vh") {
+        return v.trim().parse::<f32>().ok().map(|n| n * viewport_size().1 / 100.0);
+    }
+    if let Some(v) = x.strip_suffix("vw") {
+        return v.trim().parse::<f32>().ok().map(|n| n * viewport_size().0 / 100.0);
     }
     if let Some(v) = x.strip_suffix("px") {
         return v.trim().parse().ok();

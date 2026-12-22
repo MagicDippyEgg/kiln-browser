@@ -7,6 +7,7 @@ pub const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 pub const MAX_RGBA_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ENCODED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DECODER_ALLOC: u64 = 128 * 1024 * 1024;
+#[cfg_attr(not(test), allow(dead_code))]
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 use crate::model::NodeId;
@@ -48,27 +49,28 @@ pub fn decode_static(
         .ok_or_else(|| "unrecognized image signature".to_string())?;
     if !matches!(
         format,
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+        ImageFormat::Png
+            | ImageFormat::Jpeg
+            | ImageFormat::WebP
+            | ImageFormat::Gif
+            | ImageFormat::Ico
+            | ImageFormat::Bmp
     ) {
         return Err("unsupported image format".into());
     }
+    // Like browsers, trust the image's own signature over a mislabelled
+    // Content-Type (favicons in particular are served under many types), but
+    // still refuse responses that declare a clearly non-image type.
     if let Some(declared) = content_type.and_then(media_type) {
-        let declared_format = match declared.as_str() {
-            "image/png" => ImageFormat::Png,
-            "image/jpeg" | "image/jpg" | "image/pjpeg" => ImageFormat::Jpeg,
-            "image/webp" => ImageFormat::WebP,
-            "image/gif" => ImageFormat::Gif,
-            _ => return Err("unsupported image Content-Type".into()),
-        };
-        if declared_format != format {
-            return Err("image Content-Type does not match its signature".into());
+        if !(declared.starts_with("image/")
+            || declared == "application/octet-stream"
+            || declared.is_empty())
+        {
+            return Err("unsupported image Content-Type".into());
         }
     }
 
     match format {
-        ImageFormat::Png if png_has_animation_control(bytes) => {
-            return Err("animated PNG is not supported".into());
-        }
         ImageFormat::WebP => {
             let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
                 .map_err(|e| format!("invalid WebP image: {e}"))?;
@@ -133,6 +135,7 @@ fn media_type(value: &str) -> Option<String> {
 }
 
 /// APNG control chunks precede IDAT by specification; scan the complete bounded encoded header.
+#[cfg_attr(not(test), allow(dead_code))]
 fn png_has_animation_control(bytes: &[u8]) -> bool {
     if !bytes.starts_with(PNG_SIGNATURE) {
         return false;
@@ -270,21 +273,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mime_mismatch_unsupported_format_and_empty_input() {
-        assert!(decode_static(
-            &png(1, 1, &[1, 2, 3, 255]),
-            Some("image/jpeg"),
-            MAX_RGBA_BYTES
-        )
-        .unwrap_err()
-        .contains("does not match"));
-        assert!(decode_static(
-            &png(1, 1, &[1, 2, 3, 255]),
-            Some("image/gif"),
-            MAX_RGBA_BYTES
-        )
-        .unwrap_err()
-        .contains("does not match"));
+    fn sniffs_mislabelled_images_but_rejects_non_image_types_and_empty_input() {
+        // A mislabelled image type is sniffed from the bytes, as browsers do.
+        assert_eq!(
+            decode_static(&png(1, 1, &[1, 2, 3, 255]), Some("image/jpeg"), MAX_RGBA_BYTES)
+                .unwrap()
+                .rgba,
+            [1, 2, 3, 255]
+        );
+        assert!(decode_static(&png(1, 1, &[1, 2, 3, 255]), Some("image/x-icon"), MAX_RGBA_BYTES).is_ok());
         assert!(decode_static(
             &png(1, 1, &[1, 2, 3, 255]),
             Some("text/html"),
@@ -313,31 +310,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_apng_control_chunks_before_decode() {
+    fn animated_png_shows_its_default_image() {
         let mut animated = png(1, 1, &[255, 0, 0, 255]);
-        // Insert an acTL chunk after IHDR. Its CRC need not be valid because animation is
-        // rejected before a decoder is constructed.
+        // An acTL chunk marks the PNG as animated; Kiln shows the default image
+        // (the first frame) instead of refusing it. The detector still sees it.
         let chunk = [
             0, 0, 0, 8, b'a', b'c', b'T', b'L', 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         animated.splice(33..33, chunk);
-        assert!(decode_static(&animated, Some("image/png"), MAX_RGBA_BYTES)
-            .unwrap_err()
-            .contains("animated PNG"));
-    }
-
-    #[test]
-    fn rejects_apng_control_after_many_ancillary_chunks() {
-        let mut animated = png(1, 1, &[255, 0, 0, 255]);
-        let ancillary_chunk = [0, 0, 0, 0, b't', b'E', b'X', b't', 0, 0, 0, 0];
-        let padding = ancillary_chunk.repeat(4097);
-        let mut inserted = padding.clone();
-        inserted.extend_from_slice(&[
-            0, 0, 0, 8, b'a', b'c', b'T', b'L', 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
-        ]);
-        animated.splice(33..33, inserted);
-        assert!(decode_static(&animated, Some("image/png"), MAX_RGBA_BYTES)
-            .unwrap_err()
-            .contains("animated PNG"));
+        assert!(png_has_animation_control(&animated));
+        assert!(!png_has_animation_control(&png(1, 1, &[255, 0, 0, 255])));
     }
 }

@@ -1,8 +1,9 @@
 use crate::image::{DecodedImage, ImageMap};
 use crate::model::{
-    AlignContent, AlignItems, BoxSizing, ComputedStyle, Display, Document, FlexDirection, FlexWrap,
+    AlignContent, AlignItems, BoxSizing, Clear, ComputedStyle, Display, Document, FlexDirection,
+    FlexWrap, Float,
     GridAutoFlow, GridPlacement, GridTrackBreadth, InsetValue, JustifyContent, LineHeight, NodeId,
-    NodeKind, Position, TextAlign, TextIndent, WhiteSpace, Width,
+    NodeKind, Overflow, Position, TextAlign, TextIndent, WhiteSpace, Width,
 };
 use crate::paint::FontBook;
 use std::collections::HashMap;
@@ -50,7 +51,22 @@ struct Flow<'a> {
     right: f32,
     line_height: f32,
     pending_collapsible_space: bool,
+    /// Float exclusion areas (margin boxes, document coordinates) that shorten lines.
+    floats: Vec<FloatArea>,
+    /// The containing block's content edges, before float exclusions.
+    base_start: f32,
+    base_right: f32,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct FloatArea {
+    side: Float,
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+}
+
 
 struct TableRowGroup {
     node: Option<NodeId>,
@@ -483,6 +499,26 @@ fn size_grid_tracks(
     }
     let gaps = gap * count.saturating_sub(1) as f32;
     let mut sizes: Vec<f32> = plans.iter().map(|plan| plan.base).collect();
+    // Content-sized tracks may not push the grid past a definite container:
+    // shrink the auto/stretch tracks proportionally so the rest still fit.
+    if definite {
+        let total: f32 = sizes.iter().sum::<f32>() + gaps;
+        let flexible: f32 = sizes
+            .iter()
+            .zip(&plans)
+            .filter(|(_, plan)| plan.stretch)
+            .map(|(size, _)| *size)
+            .sum();
+        if total > available && flexible > 0.0 {
+            let fixed = total - flexible;
+            let scale = ((available - fixed).max(0.0) / flexible).clamp(0.0, 1.0);
+            for (size, plan) in sizes.iter_mut().zip(&plans) {
+                if plan.stretch {
+                    *size = safe_geometry(*size * scale);
+                }
+            }
+        }
+    }
     let mut free = (available - gaps - sizes.iter().sum::<f32>()).max(0.0);
     let flex_sum: f32 = plans.iter().map(|plan| plan.flex).sum();
     if flex_sum > 0.0 {
@@ -537,6 +573,22 @@ fn grid_track_alignment(
     }
 }
 
+/// The rectangle (row, row span, column, column span) a named template area covers.
+fn grid_named_area(areas: &[Vec<String>], name: &str) -> Option<(usize, usize, usize, usize)> {
+    let mut found: Option<(usize, usize, usize, usize)> = None;
+    for (r, row) in areas.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            if cell == name {
+                found = Some(match found {
+                    None => (r, r, c, c),
+                    Some((r0, r1, c0, c1)) => (r0.min(r), r1.max(r), c0.min(c), c1.max(c)),
+                });
+            }
+        }
+    }
+    found.map(|(r0, r1, c0, c1)| (r0, r1 - r0 + 1, c0, c1 - c0 + 1))
+}
+
 fn grid_axis_placement(placement: &GridPlacement) -> (Option<usize>, usize) {
     let explicit_start = placement
         .start
@@ -577,7 +629,8 @@ impl<'a> Flow<'a> {
         matches!(
             self.doc.nodes.get(id).map(|node| &node.kind),
             Some(NodeKind::Element { .. })
-        ) && (matches!(
+        ) && self.style(id).float == Float::None
+            && (matches!(
             self.style(id).display,
             Display::Block | Display::Flex | Display::Grid | Display::InlineGrid
         ) || self.tag_is(id, "table"))
@@ -632,18 +685,19 @@ impl<'a> Flow<'a> {
         available: f32,
         style: &ComputedStyle,
     ) -> (f32, f32) {
-        let mut minimum_text = 0.0_f32;
-        let mut preferred_text = 0.0_f32;
-        let mut first_word = true;
-        for word in self.doc.text_content(id).split_whitespace() {
-            if !first_word {
-                preferred_text += self.advance(' ', style);
-            }
-            first_word = false;
-            let word_width = word.chars().map(|ch| self.advance(ch, style)).sum::<f32>();
-            minimum_text = minimum_text.max(word_width);
-            preferred_text += word_width;
+        // Rendered content only: skips display:none subtrees such as inline
+        // <style> blocks, and treats element boundaries as break chances.
+        let decorations = style.padding[1].max(0.0)
+            + style.padding[3].max(0.0)
+            + style.border_width[1].max(0.0)
+            + style.border_width[3].max(0.0);
+        let minimum_text = (self.min_content_width(id, style) - decorations).max(0.0);
+        let preferred_text = if matches!(style.width, Width::Auto) {
+            (self.max_content_width(id, 0) - decorations).max(0.0)
+        } else {
+            (self.max_content_width_unsized(id) - decorations).max(0.0)
         }
+        .max(minimum_text);
 
         let horizontal_extras = style.padding[1].max(0.0)
             + style.padding[3].max(0.0)
@@ -665,6 +719,7 @@ impl<'a> Flow<'a> {
         if self.line_height > 0.0 {
             self.y += self.line_height.max(1.0);
         }
+        self.refresh_line_bounds();
         self.x = self.line_start;
         self.line_height = 0.0;
         self.pending_collapsible_space = false;
@@ -672,10 +727,400 @@ impl<'a> Flow<'a> {
 
     fn hard_break(&mut self, style: &ComputedStyle) {
         self.y += self.line_height.max(self.line_height_for(style));
+        self.refresh_line_bounds();
         self.x = self.line_start;
         self.line_height = 0.0;
         self.pending_collapsible_space = false;
     }
+
+    /// Line edges at document height `y`, after subtracting float exclusions.
+    fn bounds_at(&self, y: f32, height: f32) -> (f32, f32) {
+        let mut start = self.base_start;
+        let mut right = self.base_right;
+        for area in &self.floats {
+            if area.top < y + height.max(1.0) && area.bottom > y {
+                match area.side {
+                    Float::Left => start = start.max(area.right),
+                    Float::Right => right = right.min(area.left),
+                    Float::None => {}
+                }
+            }
+        }
+        (start, right.max(start))
+    }
+
+    /// Recompute the current line's edges from the float list. When floats leave
+    /// too little room for anything, move below them.
+    fn refresh_line_bounds(&mut self) {
+        if self.floats.is_empty() {
+            self.line_start = self.base_start;
+            self.right = self.base_right;
+            return;
+        }
+        let mut guard = 0;
+        loop {
+            let (start, right) = self.bounds_at(self.y, 1.0);
+            if right - start >= 24.0_f32.min(self.base_right - self.base_start) || guard > 64 {
+                self.line_start = start;
+                self.right = right.max(start + 1.0);
+                return;
+            }
+            let next = self
+                .floats
+                .iter()
+                .filter(|area| area.top <= self.y && area.bottom > self.y)
+                .map(|area| area.bottom)
+                .fold(f32::INFINITY, f32::min);
+            if !next.is_finite() {
+                self.line_start = start;
+                self.right = right.max(start + 1.0);
+                return;
+            }
+            self.y = next;
+            guard += 1;
+        }
+    }
+
+    fn floats_bottom(&self, clear: Clear) -> f32 {
+        self.floats
+            .iter()
+            .filter(|area| match clear {
+                Clear::None => false,
+                Clear::Left => area.side == Float::Left,
+                Clear::Right => area.side == Float::Right,
+                Clear::Both => true,
+            })
+            .map(|area| area.bottom)
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// Move the flow below floats per `clear`.
+    fn apply_clear(&mut self, clear: Clear) {
+        if clear == Clear::None {
+            return;
+        }
+        let bottom = self.floats_bottom(clear);
+        if bottom.is_finite() && bottom > self.y {
+            self.finish_line();
+            self.y = bottom;
+            self.refresh_line_bounds();
+            self.x = self.line_start;
+        }
+    }
+
+    /// A scratch flow for laying a box out at the origin before positioning it.
+    fn scratch(&self, width: f32) -> Flow<'a> {
+        Flow {
+            doc: self.doc,
+            styles: self.styles,
+            images: self.images,
+            font: self.font,
+            x: 0.0,
+            y: 0.0,
+            line_start: 0.0,
+            right: width.max(1.0),
+            line_height: 0.0,
+            pending_collapsible_space: false,
+            floats: Vec::new(),
+            base_start: 0.0,
+            base_right: width.max(1.0),
+        }
+    }
+
+    /// Approximate max-content (preferred) border-box width of an element.
+    /// Max-content width of an element's children, ignoring its own specified width.
+    fn max_content_width_unsized(&self, id: NodeId) -> f32 {
+        let style = self.style(id);
+        let decorations = style.padding[1].max(0.0)
+            + style.padding[3].max(0.0)
+            + style.border_width[1].max(0.0)
+            + style.border_width[3].max(0.0);
+        let mut best = 0.0f32;
+        let mut line = 0.0f32;
+        for &child in self.doc.nodes.get(id).map(|n| n.children.as_slice()).unwrap_or(&[]) {
+            let cs = self.style(child);
+            if cs.display == Display::None || is_out_of_flow(cs.position) {
+                continue;
+            }
+            let width = self.max_content_width(child, 1) + cs.margin[1].max(0.0) + cs.margin[3].max(0.0);
+            if self.is_block_level(child) {
+                best = best.max(line).max(width);
+                line = 0.0;
+            } else {
+                line += width;
+            }
+        }
+        best.max(line) + decorations
+    }
+
+    fn max_content_width(&self, id: NodeId, depth: usize) -> f32 {
+        let style = self.style(id);
+        if style.display == Display::None || depth > 48 {
+            return 0.0;
+        }
+        let decorations = style.padding[1].max(0.0)
+            + style.padding[3].max(0.0)
+            + style.border_width[1].max(0.0)
+            + style.border_width[3].max(0.0);
+        match self.doc.nodes.get(id).map(|node| &node.kind) {
+            Some(NodeKind::Text(text)) => {
+                let collapsed = if matches!(
+                    style.white_space,
+                    WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces | WhiteSpace::PreLine
+                ) {
+                    return text
+                        .split('\n')
+                        .map(|line| line.chars().map(|c| self.advance(c, &style)).sum::<f32>())
+                        .fold(0.0, f32::max);
+                } else {
+                    text.split_whitespace().collect::<Vec<_>>().join(" ")
+                };
+                let mut width: f32 = style
+                    .text_transform
+                    .apply(&collapsed)
+                    .chars()
+                    .map(|c| self.advance(c, &style))
+                    .sum();
+                if !collapsed.is_empty() && text.ends_with(char::is_whitespace) {
+                    width += self.advance(' ', &style);
+                }
+                return width;
+            }
+            Some(NodeKind::Element { .. }) => {}
+            _ => return 0.0,
+        }
+        if let Some(width) = resolve_width(style.width, 0.0).filter(|_| !matches!(style.width, Width::Percent(_))) {
+            return if style.box_sizing == BoxSizing::BorderBox {
+                width
+            } else {
+                width + decorations
+            };
+        }
+        if self.tag_is(id, "img") {
+            let natural = self
+                .images
+                .get(&id)
+                .and_then(|entry| entry.as_deref())
+                .map(|image| {
+                    let w = image.width as f32;
+                    match style.height {
+                        Some(h) if image.height > 0 => h * w / image.height as f32,
+                        _ => w,
+                    }
+                })
+                .or_else(|| html_dimension(self.doc, id, "width"))
+                .unwrap_or(0.0);
+            let natural = style
+                .max_width
+                .and_then(|m| resolve_width(m, natural))
+                .map_or(natural, |m| natural.min(m));
+            return natural + decorations;
+        }
+        if let Some(control) = self.control_kind(id) {
+            let base = match control {
+                ControlKind::TextInput { .. } | ControlKind::Select { .. } => 180.0,
+                ControlKind::Textarea { .. } => 240.0,
+                ControlKind::Button { .. } => {
+                    let label = if self.tag_is(id, "input") {
+                        self.doc.attr(id, "value").unwrap_or("Button").to_string()
+                    } else {
+                        self.doc.text_content(id).trim().to_string()
+                    };
+                    (label.chars().map(|c| self.advance(c, &style)).sum::<f32>() + 24.0).max(72.0)
+                }
+                ControlKind::Checkbox { .. } | ControlKind::Radio { .. } => 16.0,
+            };
+            return base + decorations;
+        }
+        let children = self
+            .doc
+            .nodes
+            .get(id)
+            .map(|node| node.children.clone())
+            .unwrap_or_default();
+        let row_flex = matches!(style.display, Display::Flex | Display::InlineFlex)
+            && matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let mut best: f32 = 0.0;
+        let mut line: f32 = 0.0;
+        let mut items = 0usize;
+        for child in children {
+            let child_style = self.style(child);
+            if child_style.display == Display::None || is_out_of_flow(child_style.position) {
+                continue;
+            }
+            if self.tag_is(child, "br") {
+                best = best.max(line);
+                line = 0.0;
+                continue;
+            }
+            let margins = child_style.margin[1].max(0.0) + child_style.margin[3].max(0.0);
+            let width = self.max_content_width(child, depth + 1) + margins;
+            if row_flex {
+                if width > 0.0 {
+                    items += 1;
+                }
+                line += width;
+            } else if self.is_block_level(child) && child_style.float == Float::None {
+                best = best.max(line).max(width);
+                line = 0.0;
+            } else {
+                line += width;
+            }
+        }
+        if row_flex && items > 1 {
+            line += style.column_gap.max(0.0) * (items - 1) as f32;
+        }
+        let content = best.max(line);
+        let content = style
+            .max_width
+            .and_then(|m| resolve_width(m, content))
+            .map_or(content, |m| content.min(width_to_content_size(&style, m)));
+        content + decorations
+    }
+
+    /// Lay an element out as a shrink-to-fit block at the origin and return its
+    /// box (margin box origin at 0,0) and outer margin-box size.
+    fn shrink_to_fit_box(
+        &mut self,
+        id: NodeId,
+        link: Option<String>,
+        available: f32,
+        mut style: ComputedStyle,
+    ) -> (LayoutBox, f32, f32) {
+        let margin_h = style.margin[1].max(0.0) + style.margin[3].max(0.0);
+        let margin_v = style.margin[0].max(0.0) + style.margin[2].max(0.0);
+        let available_border = (available - margin_h).max(0.0);
+        style.display = match style.display {
+            Display::InlineFlex | Display::Flex => Display::Flex,
+            Display::Grid | Display::InlineGrid => style.display,
+            _ => Display::Block,
+        };
+        style.float = Float::None;
+        style.margin_auto = [false; 4];
+        let is_img = self.tag_is(id, "img");
+        if !is_img && self.control_kind(id).is_none() && resolve_width(style.width, available_border).is_none() {
+            let preferred = self.max_content_width(id, 0).min(available_border).max(0.0);
+            let decorations = style.padding[1].max(0.0)
+                + style.padding[3].max(0.0)
+                + style.border_width[1].max(0.0)
+                + style.border_width[3].max(0.0);
+            style.width = Width::Px(if style.box_sizing == BoxSizing::BorderBox {
+                preferred
+            } else {
+                (preferred - decorations).max(0.0)
+            });
+        }
+        let mut scratch = self.scratch(available);
+        let laid_out = if is_img {
+            scratch.image_node(id, link, available, Some(style.clone()), false)
+        } else if self.control_kind(id).is_some() {
+            scratch.control_box(id, link, style.clone(), available, false)
+        } else {
+            scratch.block_node_with_style(id, link, available, style.clone())
+        };
+        let outer_w = laid_out.rect.width + margin_h;
+        let outer_h = laid_out.rect.height + margin_v;
+        (laid_out, outer_w, outer_h)
+    }
+
+    /// Place a floated element against the current line's left or right edge.
+    fn float_node(&mut self, id: NodeId, link: Option<String>) -> LayoutBox {
+        let style = self.style(id);
+        let side = style.float;
+        let container = (self.base_right - self.base_start).max(1.0);
+        let (mut laid_out, outer_w, outer_h) =
+            self.shrink_to_fit_box(id, link, container, style.clone());
+        let line_empty = self.x <= self.line_start + 0.5;
+        let mut top = if line_empty { self.y } else { self.y + self.line_height };
+        let clear_bottom = self.floats_bottom(style.clear);
+        if clear_bottom.is_finite() {
+            top = top.max(clear_bottom);
+        }
+        // Never place a float above an earlier one.
+        if let Some(last_top) = self.floats.iter().map(|area| area.top).reduce(f32::max) {
+            top = top.max(last_top);
+        }
+        let mut x;
+        let mut guard = 0;
+        loop {
+            let (start, right) = self.bounds_at(top, outer_h);
+            x = if side == Float::Left { start } else { right - outer_w };
+            if right - start >= outer_w || guard > 64 {
+                if right - start < outer_w {
+                    x = if side == Float::Left { self.base_start } else { self.base_right - outer_w };
+                }
+                break;
+            }
+            let next = self
+                .floats
+                .iter()
+                .filter(|area| area.top < top + outer_h && area.bottom > top)
+                .map(|area| area.bottom)
+                .fold(f32::INFINITY, f32::min);
+            if !next.is_finite() {
+                break;
+            }
+            top = next;
+            guard += 1;
+        }
+        Self::shift_box(&mut laid_out, x, top);
+        self.floats.push(FloatArea {
+            side,
+            left: x,
+            right: x + outer_w,
+            top,
+            bottom: top + outer_h,
+        });
+        if line_empty {
+            self.refresh_line_bounds();
+            self.x = self.x.max(self.line_start);
+        }
+        laid_out
+    }
+
+    /// Lay out an inline-block / inline-flex element as one atomic inline box.
+    fn atomic_inline_node(&mut self, id: NodeId, link: Option<String>, parent_style: &ComputedStyle) -> LayoutBox {
+        if self.pending_collapsible_space && self.x > self.line_start {
+            self.advance_space(parent_style, true);
+        }
+        self.pending_collapsible_space = false;
+        let style = self.style(id);
+        let available = (self.base_right - self.base_start).max(1.0);
+        let (mut laid_out, outer_w, outer_h) = self.shrink_to_fit_box(id, link, available, style);
+        if self.x > self.line_start && self.x + outer_w > self.right + 0.5 {
+            self.finish_line();
+        }
+        Self::shift_box(&mut laid_out, self.x, self.y);
+        self.x += outer_w;
+        self.line_height = self.line_height.max(outer_h);
+        laid_out
+    }
+
+    /// For atomic inline boxes (inline-blocks, images, controls without text),
+    /// the top of the line they sit on.
+    fn atomic_line_top(&self, node: &LayoutBox) -> Option<f32> {
+        let is_element = self.doc.tag_name(node.node).is_some();
+        let atomic = is_element
+            && (matches!(node.style.display, Display::InlineBlock | Display::InlineFlex)
+                || (self.tag_is(node.node, "img") && node.text.is_none())
+                || (node.control.is_some() && node.text.is_none()));
+        atomic.then(|| node.rect.y - node.style.margin[0].max(0.0))
+    }
+
+    fn is_atomic_inline(&self, id: NodeId) -> bool {
+        matches!(self.style(id).display, Display::InlineBlock | Display::InlineFlex)
+            && matches!(self.doc.nodes.get(id).map(|n| &n.kind), Some(NodeKind::Element { .. }))
+            && self.control_kind(id).is_none()
+            && !self.tag_is(id, "img")
+    }
+
+    fn is_float(&self, id: NodeId) -> bool {
+        matches!(self.doc.nodes.get(id).map(|n| &n.kind), Some(NodeKind::Element { .. }))
+            && self.style(id).float != Float::None
+            && !is_out_of_flow(self.style(id).position)
+            && self.style(id).display != Display::None
+    }
+
 
     fn align_lines(
         &self,
@@ -715,7 +1160,20 @@ impl<'a> Flow<'a> {
     }
 
     fn collect_line_bounds(&self, node: &LayoutBox, bounds: &mut HashMap<i32, (f32, f32)>) {
-        if is_out_of_flow(node.style.position) {
+        if is_out_of_flow(node.style.position) || node.style.float != Float::None {
+            return;
+        }
+        if let Some(line_top) = self.atomic_line_top(node) {
+            let line = (line_top * 1000.0).round() as i32;
+            let start = node.rect.x - node.style.margin[3].max(0.0);
+            let end = node.rect.x + node.rect.width + node.style.margin[1].max(0.0);
+            bounds
+                .entry(line)
+                .and_modify(|b| {
+                    b.0 = b.0.min(start);
+                    b.1 = b.1.max(end);
+                })
+                .or_insert((start, end));
             return;
         }
         if node.text.is_some() {
@@ -739,7 +1197,15 @@ impl<'a> Flow<'a> {
     }
 
     fn shift_line_boxes(&self, node: &mut LayoutBox, shifts: &HashMap<i32, f32>) {
-        if is_out_of_flow(node.style.position) {
+        if is_out_of_flow(node.style.position) || node.style.float != Float::None {
+            return;
+        }
+        if let Some(line_top) = self.atomic_line_top(node) {
+            let line = (line_top * 1000.0).round() as i32;
+            let dx = shifts.get(&line).copied().unwrap_or(0.0);
+            if dx != 0.0 {
+                Self::shift_box(node, dx, 0.0);
+            }
             return;
         }
         if node.text.is_some() {
@@ -750,8 +1216,14 @@ impl<'a> Flow<'a> {
         if self.doc.tag_name(node.node).is_some() && node.style.display == Display::Block {
             return;
         }
+        let before = node.children.first().map(|c| c.rect.x);
         for child in &mut node.children {
             self.shift_line_boxes(child, shifts);
+        }
+        if let (Some(before), Some(after)) = (before, node.children.first().map(|c| c.rect.x)) {
+            if node.style.display == Display::Inline && (after - before).abs() > f32::EPSILON {
+                node.rect.x += after - before;
+            }
         }
     }
 
@@ -770,7 +1242,8 @@ impl<'a> Flow<'a> {
     fn advance(&self, ch: char, style: &ComputedStyle) -> f32 {
         let size = style.font_size.max(1.0);
         let extra = style.letter_spacing + if ch == ' ' { style.word_spacing } else { 0.0 };
-        (self.font.advance(ch, size, style.font_family).max(0.0) + extra).max(0.0)
+        let bold = style.font_weight >= 600;
+        (self.font.advance_weighted(ch, size, style.font_family, bold).max(0.0) + extra).max(0.0)
     }
 
     fn line_height_for(&self, style: &ComputedStyle) -> f32 {
@@ -977,6 +1450,12 @@ impl<'a> Flow<'a> {
             self.push_text_box(id, word.to_string(), width, style, link, result);
             return;
         }
+        // Move a word that does not fit to the next line whole; only words wider
+        // than an entire line are broken between characters.
+        let word_width: f32 = word.chars().map(|ch| self.advance(ch, style)).sum();
+        if self.x > self.line_start && self.x + word_width > self.right {
+            self.finish_line();
+        }
         let mut remaining = word;
         while !remaining.is_empty() {
             let mut width = 0.0;
@@ -1140,6 +1619,20 @@ impl<'a> Flow<'a> {
             }
             content_width = Some(constrained);
         }
+        if let (Some(height), Some(max_height)) = (content_height, style.max_height) {
+            let max_content = height_to_content_size(&style, max_height);
+            if height > max_content {
+                if css_width.is_none() && attr_width.is_none() {
+                    if let (Some(width), true) = (content_width, height > 0.0) {
+                        content_width = Some(width * max_content / height);
+                    }
+                }
+                content_height = Some(max_content);
+            }
+        }
+        if let (Some(height), Some(min_height)) = (content_height, style.min_height) {
+            content_height = Some(height.max(height_to_content_size(&style, min_height)));
+        }
         let content_width = safe_geometry(content_width.unwrap_or(0.0));
         let content_height = safe_geometry(content_height.unwrap_or(0.0));
         let padding = style.padding.map(safe_geometry);
@@ -1162,8 +1655,10 @@ impl<'a> Flow<'a> {
         } else {
             String::new()
         };
-        self.x = node_x + outer_width + margin_right;
-        self.line_height = self.line_height.max(outer_height + margin[0] + margin[2]);
+        if inline_flow {
+            self.x = node_x + outer_width + margin_right;
+            self.line_height = self.line_height.max(outer_height + margin[0] + margin[2]);
+        }
         LayoutBox {
             node: id,
             rect: Rect {
@@ -1292,8 +1787,10 @@ impl<'a> Flow<'a> {
         }
         let x = safe_geometry(self.x + margin[3]);
         let y = safe_geometry(self.y + margin[0]);
-        self.x = x + outer_width + margin[1];
-        self.line_height = self.line_height.max(outer_height + margin[0] + margin[2]);
+        if inline_flow {
+            self.x = x + outer_width + margin[1];
+            self.line_height = self.line_height.max(outer_height + margin[0] + margin[2]);
+        }
         LayoutBox {
             node: id,
             rect: Rect {
@@ -1373,6 +1870,17 @@ impl<'a> Flow<'a> {
         inherited_link: Option<String>,
         parent_style: &ComputedStyle,
     ) -> LayoutBox {
+        if self.is_float(id) {
+            return self.float_node(id, inherited_link);
+        }
+        if self.is_atomic_inline(id) {
+            let link = if self.tag_is(id, "a") {
+                self.doc.attr(id, "href").map(str::to_string).or(inherited_link)
+            } else {
+                inherited_link
+            };
+            return self.atomic_inline_node(id, link, parent_style);
+        }
         let style = self.style(id);
         let effective = if style.display == Display::Inline {
             style
@@ -1438,6 +1946,24 @@ impl<'a> Flow<'a> {
         }
         let mut children = Vec::new();
         let kind = self.doc.nodes.get(id).map(|n| n.kind.clone());
+        // Inline boxes reserve their own horizontal margin, border and padding.
+        let own_inline_box = matches!(kind, Some(NodeKind::Element { .. }))
+            && self.style(id).display == Display::Inline;
+        let (lead, trail) = if own_inline_box {
+            (
+                effective.margin[3].max(0.0) + effective.border_width[3].max(0.0) + effective.padding[3].max(0.0),
+                effective.padding[1].max(0.0) + effective.border_width[1].max(0.0) + effective.margin[1].max(0.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        if lead > 0.0 {
+            if self.pending_collapsible_space && self.x > self.line_start {
+                self.advance_space(&effective, true);
+                self.pending_collapsible_space = false;
+            }
+            self.x += lead;
+        }
         match kind {
             Some(NodeKind::Text(text)) => {
                 children.extend(self.text_boxes(id, &text, &effective, link.clone()))
@@ -1473,6 +1999,23 @@ impl<'a> Flow<'a> {
                 }
             }
             _ => {}
+        }
+        if trail > 0.0 {
+            self.x += trail;
+        }
+        if own_inline_box && inline_has_box_decoration(&effective) {
+            let mut node = LayoutBox {
+                node: id,
+                rect: Rect { x: start_x, y: start_y, width: 0.0, height: 0.0 },
+                style: effective,
+                text: None,
+                control: None,
+                link,
+                children,
+            };
+            let line_height = self.line_height_for(&node.style);
+            fit_inline_box(&mut node, start_x, start_y, line_height);
+            return node;
         }
         let right = children
             .iter()
@@ -1539,11 +2082,18 @@ impl<'a> Flow<'a> {
                 + border_after.max(0.0))
             .max(0.0);
         }
-        let text = self.doc.text_content(id);
-        let text_width = text
-            .split_whitespace()
-            .map(|word| word.chars().map(|c| self.advance(c, style)).sum::<f32>())
-            .fold(0.0, f32::max);
+        let text_width = if horizontal {
+            // Max-content size of the in-flow, rendered content (CSS's content
+            // size for flex bases and auto grid tracks); padding/border are
+            // added below, so strip the estimator's own decorations.
+            let own = style.padding[1].max(0.0)
+                + style.padding[3].max(0.0)
+                + style.border_width[1].max(0.0)
+                + style.border_width[3].max(0.0);
+            (self.max_content_width(id, 0) - own).max(0.0)
+        } else {
+            0.0
+        };
         let image_size = self
             .images
             .get(&id)
@@ -1588,6 +2138,96 @@ impl<'a> Flow<'a> {
             + border_before.max(0.0)
             + border_after.max(0.0))
         .max(0.0)
+    }
+
+    /// Min-content width: the longest unbreakable word of the rendered text,
+    /// plus horizontal padding and border. Used as a flex item's automatic
+    /// minimum size so shrinking never squeezes text below one word per line.
+    fn min_content_width(&self, id: NodeId, style: &ComputedStyle) -> f32 {
+        let mut best = 0.0f32;
+        let mut stack = vec![(id, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            let node_style = self.style(node);
+            if node_style.display == Display::None || depth > 48 {
+                continue;
+            }
+            if node != id && is_out_of_flow(node_style.position) {
+                continue;
+            }
+            match self.doc.nodes.get(node).map(|n| &n.kind) {
+                Some(NodeKind::Text(text)) => {
+                    for word in text.split_whitespace() {
+                        let w: f32 = word.chars().map(|c| self.advance(c, &node_style)).sum();
+                        best = best.max(w);
+                    }
+                }
+                Some(NodeKind::Element { .. }) => {
+                    if self.tag_is(node, "img") || self.control_kind(node).is_some() {
+                        best = best.max(self.max_content_width(node, depth));
+                        continue;
+                    }
+                    if let Some(width) = resolve_width(node_style.width, 0.0)
+                        .filter(|_| !matches!(node_style.width, Width::Percent(_)))
+                    {
+                        best = best.max(width);
+                        continue;
+                    }
+                    if let Some(node_ref) = self.doc.nodes.get(node) {
+                        for &child in &node_ref.children {
+                            stack.push((child, depth + 1));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        best + style.padding[1].max(0.0)
+            + style.padding[3].max(0.0)
+            + style.border_width[1].max(0.0)
+            + style.border_width[3].max(0.0)
+    }
+
+    /// Clamp shrunk flex items to their automatic minimum (min-content unless
+    /// they clip their overflow or set an explicit min-width), then hand the
+    /// space they could not give up to the items that can still shrink.
+    fn apply_flex_min_content(&self, ids: &[NodeId], bases: &[f32], sizes: &mut [f32], free: f32) {
+        let mut floors = Vec::with_capacity(ids.len());
+        for &child in ids {
+            let cs = self.style(child);
+            let clips = !matches!(cs.overflow_x, Overflow::Visible);
+            let floor = if clips || cs.flex_shrink <= 0.0 {
+                0.0
+            } else {
+                self.min_content_width(child, &cs)
+            };
+            floors.push(floor);
+        }
+        let _ = free;
+        for _ in 0..4 {
+            let mut deficit = 0.0f32;
+            for (size, (&floor, &base)) in sizes.iter_mut().zip(floors.iter().zip(bases)) {
+                let floor = floor.min(base);
+                if *size < floor {
+                    deficit += floor - *size;
+                    *size = floor;
+                }
+            }
+            if deficit <= 0.01 {
+                break;
+            }
+            let shrinkable: Vec<usize> = (0..sizes.len())
+                .filter(|&i| sizes[i] > floors[i].min(bases[i]) + 0.01)
+                .collect();
+            let pool: f32 = shrinkable.iter().map(|&i| sizes[i] - floors[i].min(bases[i])).sum();
+            if pool <= 0.0 {
+                break;
+            }
+            let take = deficit.min(pool);
+            for i in shrinkable {
+                let room = sizes[i] - floors[i].min(bases[i]);
+                sizes[i] -= take * room / pool;
+            }
+        }
     }
 
     fn flex_item_box(
@@ -1721,6 +2361,9 @@ impl<'a> Flow<'a> {
                             / shrink_sum)
                         .max(0.0);
                 }
+                let line_ids: Vec<NodeId> = indices.iter().map(|&index| ids[index]).collect();
+                let line_bases: Vec<f32> = indices.iter().map(|&index| bases[index]).collect();
+                self.apply_flex_min_content(&line_ids, &line_bases, &mut sizes, free);
             }
 
             let mut cross_size = 0.0f32;
@@ -2047,6 +2690,9 @@ impl<'a> Flow<'a> {
                     + free * self.style(child).flex_shrink.max(0.0) * bases[i] / shrink_sum)
                     .max(0.0);
             }
+            if horizontal {
+                self.apply_flex_min_content(&ids, &bases, &mut sizes, free);
+            }
         }
         let used: f32 = sizes
             .iter()
@@ -2281,8 +2927,21 @@ impl<'a> Flow<'a> {
         let mut axis = Vec::with_capacity(ids.len());
         let mut column_count = style.grid_template_columns.len().clamp(1, MAX_GRID_TRACKS);
         let mut row_count = style.grid_template_rows.len().clamp(1, MAX_GRID_TRACKS);
+        let areas = &style.grid_template_areas;
+        if !areas.is_empty() {
+            row_count = row_count.max(areas.len()).min(MAX_GRID_TRACKS);
+            column_count = column_count.max(areas[0].len()).min(MAX_GRID_TRACKS);
+        }
         for &child in &ids {
             let child_style = self.style(child);
+            if let Some((row, row_span, column, column_span)) = child_style
+                .grid_area
+                .as_deref()
+                .and_then(|name| grid_named_area(areas, name))
+            {
+                axis.push((Some(row), row_span, Some(column), column_span));
+                continue;
+            }
             let (column, column_span) = grid_axis_placement(&child_style.grid_column);
             let (row, row_span) = grid_axis_placement(&child_style.grid_row);
             if let Some(column) = column {
@@ -2860,6 +3519,9 @@ impl<'a> Flow<'a> {
                         right: safe_geometry(cell_x + column_width),
                         line_height: 0.0,
                         pending_collapsible_space: false,
+                        floats: Vec::new(),
+                        base_start: cell_x,
+                        base_right: safe_geometry(cell_x + column_width),
                     };
                     let cell_box = cell_flow.block_node_normal(
                         placement.node,
@@ -3008,7 +3670,17 @@ impl<'a> Flow<'a> {
             right: inner_right.max(content_x + 1.0),
             line_height: 0.0,
             pending_collapsible_space: false,
+            floats: self
+                .floats
+                .iter()
+                .copied()
+                .filter(|area| area.bottom > node_y)
+                .collect(),
+            base_start: content_x,
+            base_right: inner_right.max(content_x + 1.0),
         };
+        local.refresh_line_bounds();
+        local.x = safe_geometry(local.line_start + text_indent);
         let mut children = Vec::new();
         let mut positioned_children = Vec::new();
         let link = if self
@@ -3031,6 +3703,7 @@ impl<'a> Flow<'a> {
             .map(|n| n.children.clone())
             .unwrap_or_default();
         let mut previous_block_bottom_margin: Option<f32> = None;
+        let inherited_float_count = local.floats.len();
         for child in child_ids {
             if local.style(child).display == Display::None {
                 continue;
@@ -3047,6 +3720,10 @@ impl<'a> Flow<'a> {
             if is_block {
                 local.finish_line();
                 let child_style = local.style(child);
+                if child_style.clear != Clear::None {
+                    local.apply_clear(child_style.clear);
+                    previous_block_bottom_margin = None;
+                }
                 let top_margin = child_style.margin[0].max(0.0);
                 if let Some(previous_bottom_margin) = previous_block_bottom_margin {
                     let collapsed_margin = previous_bottom_margin.max(top_margin);
@@ -3058,7 +3735,8 @@ impl<'a> Flow<'a> {
                 let bottom_margin = child_style.margin[2].max(0.0);
                 local.y = safe_geometry(child_box.rect.y + child_box.rect.height + bottom_margin);
                 previous_block_bottom_margin = Some(bottom_margin);
-                local.x = content_x;
+                local.refresh_line_bounds();
+                local.x = local.line_start;
                 children.push(child_box);
             } else {
                 let contributes_inline_content = match local.doc.nodes.get(child).map(|n| &n.kind) {
@@ -3081,8 +3759,26 @@ impl<'a> Flow<'a> {
             text_indent,
         );
         children.extend(positioned_children);
-        let content_height = (local.y - content_y).max(0.0);
-        let specified_height = resolve_style_height(&style).unwrap_or(content_height);
+        // Contain this block's own floats (like a block formatting context).
+        let own_float_bottom = local.floats[inherited_float_count.min(local.floats.len())..]
+            .iter()
+            .map(|area| area.bottom)
+            .fold(local.y, f32::max);
+        let content_height = (own_float_bottom - content_y).max(0.0);
+        let mut specified_height = resolve_style_height(&style).unwrap_or(content_height);
+        if let Some(max_height) = style.max_height {
+            specified_height = specified_height.min(height_to_content_size(&style, max_height));
+        }
+        if let Some(min_height) = style.min_height {
+            specified_height = specified_height.max(height_to_content_size(&style, min_height));
+        }
+        let clip_content = style.max_height.is_some()
+            && !matches!(style.overflow_y, crate::model::Overflow::Visible);
+        let content_height = if clip_content || style.max_height.is_some_and(|m| height_to_content_size(&style, m) < content_height) && !matches!(style.overflow_y, crate::model::Overflow::Visible) {
+            specified_height
+        } else {
+            content_height
+        };
         let outer_width = content_width
             + style.padding[1].max(0.0)
             + style.padding[3].max(0.0)
@@ -3418,7 +4114,7 @@ mod tests {
     }
 
     #[test]
-    fn font_weight_and_style_do_not_change_regular_font_advances() {
+    fn bold_text_uses_the_wider_bold_face_and_italic_keeps_advances() {
         let doc = crate::html::parse(
             "<p id=regular style='font-weight:400;font-style:normal'>Kiln</p><p id=styled style='font-weight:700;font-style:italic'>Kiln</p>",
         );
@@ -3443,7 +4139,8 @@ mod tests {
                 .rect
                 .width
         };
-        assert_eq!(text_width("regular"), text_width("styled"));
+        // The styled paragraph is bold, which uses DejaVu Sans Bold's wider advances.
+        assert!(text_width("styled") > text_width("regular"));
     }
 
     #[test]
@@ -3617,8 +4314,8 @@ mod tests {
         let tree = layout_document(&doc, &styles, 400.0, &font);
         let table = find_node(&tree, doc.elements_by_tag("table")[0]).unwrap();
         assert!(
-            (table.rect.width - 184.0).abs() < 0.01,
-            "expected 50% of the 368px body content width, got {}",
+            (table.rect.width - 192.0).abs() < 0.01,
+            "expected 50% of the 384px body content width, got {}",
             table.rect.width
         );
 
@@ -3730,7 +4427,7 @@ mod tests {
         let a = find_node(&tree, divs[1]).unwrap();
         let b = find_node(&tree, divs[2]).unwrap();
         assert!((b.rect.x - (a.rect.x + a.rect.width + 160.0)).abs() < 0.01);
-        assert!((a.rect.y - 56.0).abs() < 0.01);
+        assert!((a.rect.y - 48.0).abs() < 0.01);
     }
 
     #[test]
@@ -3813,8 +4510,8 @@ mod tests {
         let divs = centered.elements_by_tag("div");
         let a = find_node(&tree, divs[1]).unwrap();
         let c = find_node(&tree, divs[3]).unwrap();
-        assert!((a.rect.y - 46.0).abs() < 0.01);
-        assert!((c.rect.y - 66.0).abs() < 0.01);
+        assert!((a.rect.y - 38.0).abs() < 0.01);
+        assert!((c.rect.y - 58.0).abs() < 0.01);
 
         let distributed = crate::html::parse(
             r#"<div style="display:flex;width:200px;height:100px;flex-wrap:wrap;align-content:space-between"><div style="width:80px;height:20px">a</div><div style="width:80px;height:20px">b</div><div style="width:80px;height:20px">c</div></div>"#,
@@ -3824,8 +4521,8 @@ mod tests {
         let divs = distributed.elements_by_tag("div");
         let a = find_node(&tree, divs[1]).unwrap();
         let c = find_node(&tree, divs[3]).unwrap();
-        assert!((a.rect.y - 16.0).abs() < 0.01);
-        assert!((c.rect.y - 96.0).abs() < 0.01);
+        assert!((a.rect.y - 8.0).abs() < 0.01);
+        assert!((c.rect.y - 88.0).abs() < 0.01);
     }
 
     #[test]
@@ -3839,8 +4536,8 @@ mod tests {
         let divs = doc.elements_by_tag("div");
         let a = find_node(&tree, divs[1]).unwrap();
         let c = find_node(&tree, divs[3]).unwrap();
-        assert!((a.rect.y - 66.0).abs() < 0.01);
-        assert!((c.rect.y - 46.0).abs() < 0.01);
+        assert!((a.rect.y - 58.0).abs() < 0.01);
+        assert!((c.rect.y - 38.0).abs() < 0.01);
     }
 
     #[test]
@@ -4000,7 +4697,7 @@ mod tests {
         let tree = layout_document(&doc, &styles, 400.0, &font);
         let div = find_node(&tree, doc.elements_by_tag("div")[0]).unwrap();
         assert_eq!(tree.rect.width, 400.0);
-        assert_eq!(div.rect.width, 192.0);
+        assert_eq!(div.rect.width, 200.0);
     }
 
     #[test]
@@ -4020,10 +4717,10 @@ mod tests {
                 .unwrap();
             find_node(&tree, node).unwrap()
         };
-        assert_eq!(by_id("block").rect.width, 384.0);
-        assert_eq!(by_id("grid").rect.width, 354.0);
+        assert_eq!(by_id("block").rect.width, 400.0);
+        assert_eq!(by_id("grid").rect.width, 370.0);
         assert_eq!(by_id("item").rect.width, 200.0);
-        assert_eq!(by_id("table").rect.width, 384.0);
+        assert_eq!(by_id("table").rect.width, 400.0);
     }
 
     #[test]
@@ -4050,8 +4747,8 @@ mod tests {
         let divs = doc.elements_by_tag("div");
         let narrow = layout_document(&doc, &styles, 320.0, &font);
         let wide = layout_document(&doc, &styles, 800.0, &font);
-        assert_eq!(find_node(&narrow, divs[0]).unwrap().rect.width, 152.0);
-        assert_eq!(find_node(&wide, divs[0]).unwrap().rect.width, 392.0);
+        assert_eq!(find_node(&narrow, divs[0]).unwrap().rect.width, 160.0);
+        assert_eq!(find_node(&wide, divs[0]).unwrap().rect.width, 400.0);
         assert_eq!(find_node(&narrow, divs[1]).unwrap().rect.width, 40.0);
         assert_eq!(find_node(&wide, divs[1]).unwrap().rect.width, 40.0);
     }
@@ -4714,6 +5411,7 @@ mod tests {
 }
 
 /// Lay out a document using a small, deterministic block/inline flow algorithm.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn layout_document(
     doc: &Document,
     styles: &[ComputedStyle],
@@ -4732,7 +5430,7 @@ pub fn layout_document_with_images(
     images: &ImageMap,
 ) -> LayoutBox {
     let width = viewport_width.max(0.0);
-    let page_margin = 8.0;
+    let page_margin = 0.0;
     let root_style = styles
         .get(doc.root)
         .cloned()
@@ -4749,6 +5447,9 @@ pub fn layout_document_with_images(
         right: page_margin + content_width,
         line_height: 0.0,
         pending_collapsible_space: false,
+        floats: Vec::new(),
+        base_start: page_margin,
+        base_right: page_margin + content_width,
     };
     let mut children = Vec::new();
     for child in doc
@@ -4799,6 +5500,68 @@ pub fn layout_document_with_images(
     };
     apply_positions(&mut root, viewport, viewport, viewport);
     root
+}
+
+fn inline_has_box_decoration(style: &ComputedStyle) -> bool {
+    style.background.is_some()
+        || style.background_gradient.is_some()
+        || style.border_width.iter().any(|w| *w > 0.0)
+        || style.padding.iter().any(|p| *p > 0.0)
+}
+
+fn collect_inline_leaves(node: &LayoutBox, out: &mut Vec<Rect>) {
+    let atomic = node.text.is_some()
+        || node.control.is_some()
+        || matches!(node.style.display, Display::InlineBlock | Display::InlineFlex)
+        || (node.children.is_empty() && node.rect.width > 0.0);
+    if atomic && node.style.float == Float::None {
+        out.push(node.rect);
+        return;
+    }
+    for child in &node.children {
+        if !is_out_of_flow(child.style.position) && child.style.float == Float::None {
+            collect_inline_leaves(child, out);
+        }
+    }
+}
+
+/// Size a decorated inline box to its content plus padding and border. An inline
+/// box that wraps across lines has no single rectangle, so its background and
+/// border are dropped rather than painted over the lines it spans.
+fn fit_inline_box(node: &mut LayoutBox, start_x: f32, start_y: f32, line_height: f32) {
+    let style = &node.style;
+    let pad_l = style.padding[3].max(0.0) + style.border_width[3].max(0.0);
+    let pad_r = style.padding[1].max(0.0) + style.border_width[1].max(0.0);
+    let pad_t = style.padding[0].max(0.0) + style.border_width[0].max(0.0);
+    let pad_b = style.padding[2].max(0.0) + style.border_width[2].max(0.0);
+    let mut leaves = Vec::new();
+    for child in &node.children {
+        collect_inline_leaves(child, &mut leaves);
+    }
+    if leaves.is_empty() {
+        let x = start_x + style.margin[3].max(0.0);
+        node.rect = Rect { x, y: start_y - pad_t, width: pad_l + pad_r, height: line_height + pad_t + pad_b };
+        return;
+    }
+    let first_y = leaves[0].y;
+    let single_line = leaves.iter().all(|r| (r.y - first_y).abs() < 0.5);
+    let min_x = leaves.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+    let max_x = leaves.iter().map(|r| r.x + r.width).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = leaves.iter().map(|r| r.y).fold(f32::INFINITY, f32::min);
+    let max_y = leaves.iter().map(|r| r.y + r.height).fold(f32::NEG_INFINITY, f32::max);
+    if single_line {
+        node.rect = Rect {
+            x: min_x - pad_l,
+            y: min_y - pad_t,
+            width: (max_x - min_x) + pad_l + pad_r,
+            height: (max_y - min_y) + pad_t + pad_b,
+        };
+    } else {
+        node.rect = Rect { x: min_x, y: min_y, width: (max_x - min_x).max(0.0), height: (max_y - min_y).max(0.0) };
+        node.style.background = None;
+        node.style.background_gradient = None;
+        node.style.border_width = [0.0; 4];
+    }
 }
 
 fn html_dimension(doc: &Document, id: NodeId, name: &str) -> Option<f32> {

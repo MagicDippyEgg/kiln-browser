@@ -353,6 +353,10 @@ impl Default for Document {
 pub enum Display {
     Block,
     Inline,
+    /// Atomic inline-level box whose contents use block layout.
+    InlineBlock,
+    /// Atomic inline-level box whose contents use flex layout.
+    InlineFlex,
     Flex,
     Grid,
     InlineGrid,
@@ -465,6 +469,21 @@ pub enum Visibility {
 pub enum PointerEvents {
     Auto,
     None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -699,6 +718,10 @@ pub struct ComputedStyle {
     pub align_content: AlignContent,
     pub grid_template_columns: Vec<GridTrackBreadth>,
     pub grid_template_rows: Vec<GridTrackBreadth>,
+    /// Rows of `grid-template-areas` names ("." for an empty cell).
+    pub grid_template_areas: Vec<Vec<String>>,
+    /// The item's `grid-area` name, placed by the container's template areas.
+    pub grid_area: Option<String>,
     pub grid_auto_columns: GridTrackBreadth,
     pub grid_auto_rows: GridTrackBreadth,
     pub grid_auto_flow: GridAutoFlow,
@@ -745,6 +768,10 @@ pub struct ComputedStyle {
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
     pub height: Option<f32>,
+    pub min_height: Option<f32>,
+    pub max_height: Option<f32>,
+    pub float: Float,
+    pub clear: Clear,
     pub text_align: TextAlign,
     pub text_indent: TextIndent,
     pub white_space: WhiteSpace,
@@ -773,6 +800,8 @@ impl ComputedStyle {
             align_content: AlignContent::Stretch,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_template_areas: Vec::new(),
+            grid_area: None,
             grid_auto_columns: GridTrackBreadth::Auto,
             grid_auto_rows: GridTrackBreadth::Auto,
             grid_auto_flow: GridAutoFlow::Row,
@@ -816,6 +845,10 @@ impl ComputedStyle {
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
             height: None,
+            min_height: None,
+            max_height: None,
+            float: Float::None,
+            clear: Clear::None,
             text_align: TextAlign::Left,
             text_indent: TextIndent::Length(0.0),
             white_space: WhiteSpace::Normal,
